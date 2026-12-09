@@ -43,7 +43,7 @@ firewall, workers, wkhtmltopdf and OCA `queue_job`.
 ### 1. Download
 
 ```bash
-git clone --branch v3.1.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+git clone --branch 3.1.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
 cd InstallOdooScript
 sha256sum -c SHA256SUMS        # every line must say OK
 chmod +x *.sh
