@@ -1,8 +1,8 @@
 #!/bin/bash
 ################################################################################
-# Odoo Multi-Instance Installation Script - Professional Edition
+# Odoo Multi-Instance Installation Script
 # Author: Ibrahim Aljuhani
-# Version: 3.0.3
+# Version: 3.1.0
 # Supports: Ubuntu 22.04+
 # Architecture: Configuration-First Pattern (Gather → Validate → Execute)
 # Modes: Interactive | Non-Interactive | Dry-Run
@@ -13,14 +13,21 @@ export DEBIAN_FRONTEND=noninteractive
 # ─────────────────────────────────────────────────────────────────────────────
 #  Color Definitions
 # ─────────────────────────────────────────────────────────────────────────────
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-CYAN='\033[0;36m'
-BLUE='\033[0;34m'
-PURPLE='\033[0;35m'
-BOLD='\033[1m'
-NC='\033[0m'
+# Odoo theme: purple accent, teal for success, grey labels.
+# Off when the output is not a terminal (| tee, logs) or when NO_COLOR is set
+# (https://no-color.org), so saved output stays free of escape codes.
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+    _ncol=$(tput colors 2>/dev/null || true); [[ "$_ncol" =~ ^[0-9]+$ ]] || _ncol=8
+    if (( _ncol >= 256 )); then
+        ACCENT='\033[38;5;133m'; GREEN='\033[38;5;37m'; LABEL='\033[38;5;247m'
+    else
+        ACCENT='\033[0;35m';     GREEN='\033[0;36m';    LABEL='\033[2m'
+    fi
+    YELLOW='\033[1;33m'; RED='\033[0;31m'; BOLD='\033[1m'; NC='\033[0m'
+else
+    ACCENT=''; GREEN=''; LABEL=''; YELLOW=''; RED=''; BOLD=''; NC=''
+fi
+CYAN="$ACCENT"; BLUE="$ACCENT"; PURPLE="$ACCENT"
 
 trap 'echo -e "${RED}[FATAL]${NC} Script aborted unexpectedly at line $LINENO — check the output above." >&2' ERR
 
@@ -31,13 +38,41 @@ print_step()      { echo -e "${CYAN}[  ==>  ]${NC} $1"; }
 print_danger()    { echo -e "${RED}[🔥 WARN ]${NC} $1"; }
 print_security()  { echo -e "${PURPLE}[🔒 SEC  ]${NC} $1"; }
 
+# ─── Boxes ───────────────────────────────────────────────────────────────────
+# Every box has the same inner width and is padded by code, never by hand.
+# Titles and values must be ASCII; an emoji is passed separately as the icon
+# (it is two columns wide, which ${#…} cannot know).
+BOX_W=66
+BOX_C="$ACCENT"                     # frame colour
+box_hr()     { local s; printf -v s '%*s' "$BOX_W" ''; echo "${s// /═}"; }
+box_top()    { echo -e "${BOX_C}╔$(box_hr)╗${NC}"; }
+box_mid()    { echo -e "${BOX_C}╠$(box_hr)╣${NC}"; }
+box_bottom() { echo -e "${BOX_C}╚$(box_hr)╝${NC}"; }
+box_title() {   # box_title <text> [icon]
+    local text="$1" icon="${2:-}" len l r
+    len=${#text}
+    if [[ -n "$icon" ]]; then text="$icon  $text"; len=$((len + 4)); fi
+    l=$(( (BOX_W - len) / 2 )); r=$(( BOX_W - len - l ))
+    printf "${BOX_C}║${NC}%*s${BOLD}%s${NC}%*s${BOX_C}║${NC}\n" "$l" "" "$text" "$r" ""
+}
+box_row() {     # box_row <label> <value> [value colour]
+    local label="$1" val="$2" vc="${3:-}" max=$(( BOX_W - 27 ))
+    if (( ${#val} > max )); then val="${val:0:$((max - 3))}..."; fi
+    printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : ${vc}%-${max}s${NC}${BOX_C}║${NC}\n" "$label" "$val"
+}
+box_line() {    # box_line <text> — a free text line
+    local text="$1" max=$(( BOX_W - 2 ))
+    if (( ${#text} > max )); then text="${text:0:$((max - 3))}..."; fi
+    printf "${BOX_C}║${NC}  %-${max}s${BOX_C}║${NC}\n" "$text"
+}
+
 print_banner() {
-    echo -e "${BLUE}"
-    echo "╔══════════════════════════════════════════════════════════════════╗"
-    echo "║         Odoo Multi-Instance Installer - Professional Edition     ║"
-    echo "║                        Version 3.0.3                            ║"
-    echo "╚══════════════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
+    echo ""
+    box_top
+    box_title "Odoo Multi-Instance Installer"
+    box_title "Version 3.1.0"
+    box_bottom
+    echo ""
 }
 
 print_divider() {
@@ -59,20 +94,56 @@ DRY_RUN=false
 OE_USER=""
 OE_VERSION=""
 OE_PORT=""
-LONGPOLLING_PORT=""
+GEVENT_PORT=""
 NGINX_CHOICE="n"
 NGINX_DOMAIN=""
 SSL_CHOICE="n"
 LETSENCRYPT_EMAIL=""
-INSTALL_WKHTMLTOPDF="False"
+# wkhtmltopdf is the ONLY PDF engine in Odoo 17–20 (Odoo 20 wraps it in the
+# auto-installed base_report_wkhtmltox module) — without it, PDF reports and
+# invoices fail. Enabled by default; disable with --no-wkhtmltopdf.
+INSTALL_WKHTMLTOPDF="True"
 INSTALL_QUEUE_JOB="False"
+# Odoo worker processes. "auto" = sized from CPU/RAM when Nginx is used
+# (prefork needs a proxy to route /websocket to gevent_port), 0 without Nginx.
+OE_WORKERS="auto"
+# Cloudflare-only firewall lock for 80/443. "auto" = on when a real domain is
+# used (hides the VPS origin IP), off for raw-IP installs.
+CLOUDFLARE_LOCK="auto"       # auto | true | false
+CF_PROXY_OFF_AT_INSTALL=false  # set when the domain is not proxied during setup
 OE_SUPERADMIN=""
 NGINX_ACCESS_URL=""
 
+SUPPORTED_VERSIONS="17.0 18.0 19.0 20.0"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_IP=$(hostname -I | awk '{print $1}')
 SECRETS_FILE="/root/odoo-secrets.txt"
 MANIFEST_DIR="/root/odoo-installs"
 BACKUP_DIR="/root/odoo-backups"
+KEPT_FILESTORE_DIR="/root/odoo-kept-filestore"   # written by delete_odoo.sh --keep-db
+
+# On a failed run, point to the cleanup command for the half-installed instance.
+# Only when THIS run started the installation (not when it refused to start).
+MARKER_CREATED=false
+# Private temp directory of this run (random name — no predictable /tmp paths).
+# Created on first use by work_tmp; removed on exit.
+WORK_TMP=""
+work_tmp() {
+    if [[ -z "$WORK_TMP" ]]; then
+        WORK_TMP=$(mktemp -d /tmp/odoo-install.XXXXXXXX) || print_error "Could not create a temporary directory in /tmp."
+        chmod 755 "$WORK_TMP"   # root-owned: readable by the instance user and apt, writable by root only
+    fi
+}
+on_exit() {
+    local rc=$?
+    [[ -z "$WORK_TMP" ]] || rm -rf "$WORK_TMP"
+    if (( rc != 0 )) && $MARKER_CREATED && [ -f "$MANIFEST_DIR/.installing_$OE_USER" ]; then
+        echo -e "${YELLOW}[⚠ WARN ]${NC} Installation of '$OE_USER' did not finish. Clean it up with:" >&2
+        echo "            sudo ./delete_odoo.sh --instance $OE_USER     (or run this installer again)" >&2
+    fi
+}
+trap on_exit EXIT
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Validation Helpers
@@ -93,6 +164,21 @@ check_port_in_use() {
 
 check_nginx_installed() {
     command -v nginx &>/dev/null
+}
+
+# SSH port(s) actually in use. Sources (union):
+#   • sshd -T        : effective sshd_config Port (Ubuntu 24.04's ssh.socket
+#                      generator also takes its port from here)
+#   • ss listeners   : sockets owned by sshd or by systemd socket activation
+#   • 22             : always kept as a safe fallback
+detect_ssh_ports() {
+    {
+        echo 22
+        sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'
+        ss -tlnpH 2>/dev/null | awk '/"sshd"/ {n=split($4, a, ":"); print a[n]}'
+        systemctl show ssh.socket -p Listen 2>/dev/null \
+            | grep -oE '[0-9]+ \(Stream\)' | awk '{print $1}'
+    } | grep -E '^[0-9]+$' | sort -un
 }
 
 # Poll until the given systemd service becomes active, or give up after ~60s.
@@ -118,18 +204,41 @@ wait_for_service_active() {
 # an unrelated system user (e.g. 'backup', 'deploy') can never trigger deletion.
 is_odoo_instance() {
     local user="$1"
+    ! is_reserved_name "$user"                               &&
     [ -f "/etc/${user}-server.conf" ]                        &&
     [ -f "/etc/systemd/system/${user}-server.service" ]      &&
     [ -d "/$user/${user}-server" ]                           &&
     [ -f "/$user/${user}-server/odoo-bin" ]
 }
 
-# This script's Nginx setup deliberately restricts UFW to allow ports 80/443
-# ONLY from Cloudflare's published IP ranges (see step_configure_nginx) — this
-# is an intentional security requirement, not optional. But if the domain is
-# not actually proxied through Cloudflare (orange-cloud DNS), the site becomes
-# completely unreachable with no error anywhere. This check turns that silent
-# failure into a loud, explicit warning before the firewall rule is applied.
+# The instance home is /<name>. A name equal to a top-level system directory
+# (var, opt, home, srv…) would make the installer chown -R that directory and
+# delete_odoo.sh rm -rf it — such names are never accepted, by any script.
+RESERVED_NAMES="bin boot cdrom dev etc home lib lib32 lib64 libx32 lost+found media mnt
+opt proc root run sbin snap srv swap sys tmp usr var"
+is_reserved_name() {
+    local n
+    for n in $RESERVED_NAMES; do [[ "$1" == "$n" ]] && return 0; done
+    return 1
+}
+
+# Marker of an installation that started but did not finish. It lets
+# delete_odoo.sh clean up a half-installed instance (user/role created, but
+# no config/service yet) that is_odoo_instance() would otherwise refuse.
+partial_marker()    { echo "$MANIFEST_DIR/.installing_$1"; }
+is_partial_install() { [ -f "$(partial_marker "$1")" ]; }
+
+# /<name> exists but belongs to neither an instance nor an unfinished install
+home_path_conflict() {
+    [ -e "/$1" ] && ! is_odoo_instance "$1" && ! is_partial_install "$1"
+}
+
+# In Cloudflare lock mode UFW allows ports 80/443 ONLY from Cloudflare's
+# published IP ranges (apply_cloudflare_lock, after the certificate). If the
+# domain is not proxied (orange cloud OFF) the site is unreachable once the
+# lock is active, so this check reports the DNS state up front. Proxy OFF
+# during setup is a supported workflow (direct Let's Encrypt validation) and
+# only produces a reminder to turn the orange cloud ON afterwards.
 # Requires $CF_IPV4_LIST / $CF_IPV6_LIST to already be populated by the caller.
 warn_if_domain_not_behind_cloudflare() {
     local domain="$1"
@@ -175,12 +284,69 @@ PYEOF
     then
         print_info "Domain '$domain' resolves to $resolved_ip — confirmed behind Cloudflare."
     else
-        print_warn "Domain '$domain' resolves to $resolved_ip, which is NOT a Cloudflare IP."
-        print_warn "This script's firewall only allows port 80/443 from Cloudflare — unless"
-        print_warn "you enable the Cloudflare proxy (orange cloud) for this DNS record, the"
-        print_warn "site will be COMPLETELY UNREACHABLE after this setup completes."
-        _cf_confirm_continue
+        # Supported workflow: proxy (orange cloud) OFF during setup so Let's
+        # Encrypt validates directly, then ON afterwards. The firewall lock is
+        # applied after the certificate, so this is a reminder, not an error.
+        CF_PROXY_OFF_AT_INSTALL=true
+        print_warn "Domain '$domain' resolves to $resolved_ip — not a Cloudflare IP (proxy is OFF)."
+        print_warn "OK for setup: the certificate is requested first, then the firewall is"
+        print_warn "locked to Cloudflare. Turn the orange cloud ON right after installation,"
+        print_warn "otherwise the site will be unreachable."
     fi
+}
+
+# Final decision on the Cloudflare-only firewall lock (both modes):
+#   no Nginx        → not applicable
+#   raw IP          → off (no domain to proxy; nothing to hide)
+#   domain + auto   → on  (default: protect the VPS origin IP)
+resolve_cloudflare_lock() {
+    if ! [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
+        CLOUDFLARE_LOCK="false"
+        return
+    fi
+    if is_ip_address "$NGINX_DOMAIN"; then
+        [[ "$CLOUDFLARE_LOCK" == "true" ]] && \
+            print_warn "Cloudflare lock ignored — '$NGINX_DOMAIN' is an IP address, not a domain."
+        CLOUDFLARE_LOCK="false"
+        return
+    fi
+    [[ "$CLOUDFLARE_LOCK" == "auto" ]] && CLOUDFLARE_LOCK="true"
+    return 0
+}
+
+# Final worker count (both modes). Odoo's guideline is 2×CPU+1 workers;
+# memory is budgeted at ~350 MB per worker (mix of light requests and heavy
+# reports/imports) after reserving 1 GB for the OS and PostgreSQL. The budget
+# is shared with the other Odoo instances already on this server.
+#   no Nginx → 0 (threaded): in prefork mode /websocket must be routed to
+#              gevent_port by a reverse proxy, otherwise live features break.
+resolve_workers() {
+    if [[ "$OE_WORKERS" != "auto" ]]; then
+        [[ "$OE_WORKERS" =~ ^[0-9]+$ ]] || print_error "Invalid --workers: '$OE_WORKERS' (use auto, 0 or a positive number)."
+        if (( OE_WORKERS > 0 )) && ! [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
+            print_warn "--workers $OE_WORKERS without Nginx: /websocket cannot be routed to the"
+            print_warn "gevent port, so live features (chat, notifications, POS) will not work."
+        fi
+        return 0
+    fi
+    if ! [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
+        OE_WORKERS=0
+        return 0
+    fi
+
+    local cpu ram_mb others share by_cpu by_ram
+    cpu=$(nproc 2>/dev/null || echo 1)
+    ram_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
+    others=$(grep -lE '^(gevent_port|longpolling_port)' /etc/*-server.conf 2>/dev/null \
+             | grep -vxF "/etc/${OE_USER}-server.conf" | wc -l || true)
+    [[ "$others" =~ ^[0-9]+$ ]] || others=0
+    share=$(( others + 1 ))
+    by_cpu=$(( (2 * cpu + 1) / share ))
+    by_ram=$(( (ram_mb - 1024) / 350 / share ))
+    OE_WORKERS=$(( by_cpu < by_ram ? by_cpu : by_ram ))
+    # One worker in prefork is worse than threaded mode — fall back to 0.
+    (( OE_WORKERS < 2 )) && OE_WORKERS=0
+    return 0
 }
 
 _cf_confirm_continue() {
@@ -203,6 +369,64 @@ validate_port_range() {
     [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
 
+is_ip_address() {
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$1" == *:* ]]
+}
+
+# Hostname (e.g. erp.example.com) or IP. Prevents broken/injected values from
+# reaching the Nginx config and the JSON manifest.
+validate_domain() {
+    local d="$1"
+    is_ip_address "$d" && return 0
+    [[ ${#d} -le 253 ]] &&
+    [[ "$d" =~ ^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$ ]]
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Odoo ↔ Python Compatibility
+#  Source: odoo/release.py + requirements.txt of each branch
+#    17.0 / 18.0 / 19.0 → Python 3.10+   (Ubuntu 22.04 and newer)
+#    20.0               → Python 3.12+   (Ubuntu 24.04 and newer), PostgreSQL 16+
+#  Highest Python covered by official pins: 3.14
+# ─────────────────────────────────────────────────────────────────────────────
+get_python_version() {
+    python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "0.0"
+}
+
+odoo_min_python() {
+    case "$1" in
+        20.0) echo "3.12" ;;
+        *)    echo "3.10" ;;
+    esac
+}
+
+# Returns 0 when "$1" (X.Y) >= "$2" (X.Y)
+version_ge() {
+    local a_maj a_min b_maj b_min
+    IFS='.' read -r a_maj a_min <<< "$1"
+    IFS='.' read -r b_maj b_min <<< "$2"
+    (( a_maj > b_maj || (a_maj == b_maj && a_min >= b_min) ))
+}
+
+# Returns 0 if the given Odoo version can run on this server's python3.
+check_odoo_python_compat() {
+    local ver="$1" py min
+    py=$(get_python_version)
+    min=$(odoo_min_python "$ver")
+    version_ge "$py" "$min"
+}
+
+warn_if_python_too_new() {
+    local py
+    py=$(get_python_version)
+    if version_ge "$py" "3.15"; then
+        print_warn "Python $py is newer than any version covered by Odoo's official pins (max 3.14)."
+        print_warn "Python dependencies may need to be compiled and could fail to install."
+    elif [[ "$py" == "3.14" ]]; then
+        print_warn "Python 3.14 (Ubuntu 26.04): some dependencies may lack prebuilt wheels and be compiled from source."
+    fi
+}
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  CLI Argument Parsing
 # ─────────────────────────────────────────────────────────────────────────────
@@ -211,19 +435,32 @@ parse_arguments() {
         case $1 in
             --non-interactive)  CONFIG_MODE="non-interactive"; shift ;;
             --dry-run)          DRY_RUN=true; CONFIG_MODE="non-interactive"; shift ;;
-            --instance)         OE_USER="$2"; shift 2 ;;
-            --version)          OE_VERSION="$2"; shift 2 ;;
-            --port)             OE_PORT="$2"; shift 2 ;;
+            --instance)         require_value "$@"; OE_USER="$2"; shift 2 ;;
+            --version)          require_value "$@"; OE_VERSION="$2"; shift 2 ;;
+            --port)             require_value "$@"; OE_PORT="$2"; shift 2 ;;
             --nginx)            NGINX_CHOICE="y"; shift ;;
-            --domain)           NGINX_DOMAIN="$2"; shift 2 ;;
+            --domain)           require_value "$@"; NGINX_DOMAIN="$2"; shift 2 ;;
             --ssl)              SSL_CHOICE="y"; shift ;;
-            --email)            LETSENCRYPT_EMAIL="$2"; shift 2 ;;
+            --email)            require_value "$@"; LETSENCRYPT_EMAIL="$2"; shift 2 ;;
             --wkhtmltopdf)      INSTALL_WKHTMLTOPDF="True"; shift ;;
+            --no-wkhtmltopdf)   INSTALL_WKHTMLTOPDF="False"; shift ;;
             --queue-job)        INSTALL_QUEUE_JOB="True"; shift ;;
+            --workers)          require_value "$@"; OE_WORKERS="$2"; shift 2 ;;
+            --cloudflare)       CLOUDFLARE_LOCK="true"; shift ;;
+            --no-cloudflare)    CLOUDFLARE_LOCK="false"; shift ;;
             --help|-h)          show_help; exit 0 ;;
-            *)                  shift ;;
+            *)                  echo -e "${RED}[✖ ERROR]${NC} Unknown option: '$1' (see --help)" >&2; exit 1 ;;
         esac
     done
+}
+
+# Options that take a value must actually receive one (otherwise set -u
+# aborts with an unhelpful FATAL message).
+require_value() {
+    if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo -e "${RED}[✖ ERROR]${NC} Option '$1' requires a value (see --help)" >&2
+        exit 1
+    fi
 }
 
 show_help() {
@@ -235,23 +472,27 @@ show_help() {
     echo ""
     echo "  Non-Interactive:"
     echo "    sudo ./install_odoo.sh --non-interactive \\"
-    echo "      --instance <name> --version <17.0|18.0|19.0> --port <port> \\"
+    echo "      --instance <name> --version <17.0|18.0|19.0|20.0> --port <port> \\"
     echo "      [--nginx] [--domain <domain>] [--ssl] [--email <email>] \\"
-    echo "      [--wkhtmltopdf] [--queue-job]"
+    echo "      [--no-cloudflare] [--no-wkhtmltopdf] [--queue-job] [--workers <N|auto>]"
     echo ""
     echo "  Dry-Run (simulate only):"
     echo "    sudo ./install_odoo.sh --dry-run --instance test --version 18.0 --port 8069"
     echo ""
     echo -e "${BOLD}Options:${NC}"
     printf "  %-22s %s\n" "--instance"      "Instance name (e.g., odoo-prod)"
-    printf "  %-22s %s\n" "--version"       "Odoo version: 19.0 | 18.0 | 17.0"
-    printf "  %-22s %s\n" "--port"          "HTTP port (default: 8069)"
+    printf "  %-22s %s\n" "--version"       "Odoo version: 20.0 | 19.0 | 18.0 | 17.0 (20.0 needs Ubuntu 24.04+)"
+    printf "  %-22s %s\n" "--port"          "HTTP port (default: 8069; gevent/websocket port = port + 3)"
     printf "  %-22s %s\n" "--nginx"         "Enable Nginx reverse proxy"
-    printf "  %-22s %s\n" "--domain"        "Domain name for Nginx"
-    printf "  %-22s %s\n" "--ssl"           "Enable Let's Encrypt SSL"
+    printf "  %-22s %s\n" "--domain"        "Domain name for Nginx (default: server IP)"
+    printf "  %-22s %s\n" "--ssl"           "Enable Let's Encrypt SSL (requires a real domain)"
     printf "  %-22s %s\n" "--email"         "Email for SSL notifications"
-    printf "  %-22s %s\n" "--wkhtmltopdf"   "Attempt wkhtmltopdf install (official pkg: Ubuntu 22.04/Jammy only)"
+    printf "  %-22s %s\n" "--cloudflare"    "Force Cloudflare-only firewall for 80/443 (default with a domain)"
+    printf "  %-22s %s\n" "--no-cloudflare" "Do not restrict 80/443 to Cloudflare IPs"
+    printf "  %-22s %s\n" "--wkhtmltopdf"   "Install wkhtmltopdf (default: on — required for PDF reports)"
+    printf "  %-22s %s\n" "--no-wkhtmltopdf" "Skip wkhtmltopdf (PDF reports will NOT work)"
     printf "  %-22s %s\n" "--queue-job"     "Install OCA queue_job and enable it as a server-wide module"
+    printf "  %-22s %s\n" "--workers"       "Odoo worker processes: auto (default, from CPU/RAM with Nginx) | 0 | N"
     printf "  %-22s %s\n" "--dry-run"       "Simulate without making changes"
     printf "  %-22s %s\n" "--help, -h"      "Show this help message"
 }
@@ -267,116 +508,38 @@ handle_existing_instance() {
     # caller already gates on this, but this function must never trust that
     # alone — a future caller or copy-paste elsewhere must not be able to turn
     # this into a generic "delete any system user" primitive.
-    if ! is_odoo_instance "$user"; then
+    if is_reserved_name "$user" || { ! is_odoo_instance "$user" && ! is_partial_install "$user"; }; then
         print_error "'$user' is an existing system user/service but does not look like an Odoo instance created by this script (missing config, systemd unit, source dir, or odoo-bin). Refusing to delete it — choose a different instance name."
     fi
 
-    echo -e "${RED}"
-    echo "  ┌─────────────────────────────────────────────────────────┐"
-    echo "  │  ⚠  WARNING: This action is IRREVERSIBLE!               │"
-    echo "  │     All files, logs, configs, and data will be lost.    │"
-    echo "  └─────────────────────────────────────────────────────────┘"
-    echo -e "${NC}"
+    # The actual removal is delegated to delete_odoo.sh (same directory) so
+    # there is ONE tested deletion path: it backs up / drops every database
+    # owned by the instance role (not only one named after the instance),
+    # removes Nginx, logrotate, manifests and UFW rules, and asks the user to
+    # type the instance name before deleting anything.
+    local DELETE_SCRIPT="$SCRIPT_DIR/delete_odoo.sh"
+    [[ -f "$DELETE_SCRIPT" ]] || print_error "delete_odoo.sh not found next to this script ($DELETE_SCRIPT). Download it to reinstall an existing instance."
 
-    # Offer backup before deletion
-    read -rp "  Create automatic backup before deletion? (y/N): " BACKUP_CHOICE
-    BACKUP_CHOICE=$(echo "$BACKUP_CHOICE" | tr '[:upper:]' '[:lower:]')
-    if [[ "$BACKUP_CHOICE" == "y" || "$BACKUP_CHOICE" == "yes" ]]; then
-        sudo mkdir -p "$BACKUP_DIR"
-        local BACKUP_FILE="$BACKUP_DIR/${user}_$(date +%Y%m%d_%H%M%S).tar.gz"
-        local DB_BACKUP="$BACKUP_DIR/${user}_db_$(date +%Y%m%d_%H%M%S).sql"
+    local DEL_ARGS=(--instance "$user")
 
-        print_step "Creating filesystem backup: $BACKUP_FILE"
-        sudo tar -czf "$BACKUP_FILE" \
-            "/$user" \
-            "/etc/${user}-server.conf" \
-            "/var/log/$user" 2>/dev/null \
-            || print_warn "Filesystem backup may be incomplete."
+    read -rp "  Create automatic backup before deletion? (Y/n): " BACKUP_CHOICE
+    BACKUP_CHOICE=$(echo "${BACKUP_CHOICE:-y}" | tr '[:upper:]' '[:lower:]')
+    [[ "$BACKUP_CHOICE" =~ ^(y|yes)$ ]] && DEL_ARGS+=(--backup)
 
-        print_step "Creating PostgreSQL backup: $DB_BACKUP"
-        sudo -u postgres pg_dump "$user" > "$DB_BACKUP" 2>/dev/null \
-            || print_warn "Database backup may have failed."
-
-        print_info "Full backup saved to: $BACKUP_DIR"
+    read -rp "  Also delete the PostgreSQL databases and role? (y/N): " DROP_DB_CHOICE
+    if ! [[ "$(echo "$DROP_DB_CHOICE" | tr '[:upper:]' '[:lower:]')" =~ ^(y|yes)$ ]]; then
+        # Keep the role and its databases: the reinstalled instance (same
+        # name → same role) finds its existing data again.
+        DEL_ARGS+=(--keep-db)
     fi
 
-    # Ask about PostgreSQL separately
-    read -rp "  Also delete the PostgreSQL database and user? (y/N): " DROP_DB_CHOICE
-    local DROP_POSTGRES=false
-    [[ "$(echo "$DROP_DB_CHOICE" | tr '[:upper:]' '[:lower:]')" =~ ^(y|yes)$ ]] && DROP_POSTGRES=true
+    bash "$DELETE_SCRIPT" "${DEL_ARGS[@]}" \
+        || print_error "Deletion of '$user' did not complete — installation aborted."
 
-    # Read port BEFORE removing config file (needed for UFW cleanup later)
-    local oe_port
-    oe_port=$(grep "^http_port" "/etc/${user}-server.conf" 2>/dev/null \
-              | awk -F'=' '{print $2}' | tr -d ' ' || true)
-
-    print_step "Stopping Odoo service and killing related processes..."
-    sudo systemctl stop "${user}-server" 2>/dev/null || true
-    for i in $(seq 1 5); do
-        sleep 2
-        sudo systemctl is-active --quiet "${user}-server" 2>/dev/null || break
-    done
-    sudo systemctl kill --signal=SIGKILL "${user}-server" 2>/dev/null || true
-    sleep 1
-    sudo pkill -9 -u "$user" 2>/dev/null || true
-
-    print_step "Removing systemd service and config files..."
-    sudo systemctl disable --quiet "${user}-server" 2>/dev/null || true
-    sudo rm -f "/etc/systemd/system/${user}-server.service"
-    sudo rm -f "/etc/${user}-server.conf"
-    sudo systemctl daemon-reload
-
-    print_step "Removing system user and home directory..."
-    sudo userdel -r "$user" 2>/dev/null || true
-    sudo rm -rf "/$user"
-    sudo rm -rf "/var/log/$user"
-
-    if [ "$DROP_POSTGRES" == true ]; then
-        print_danger "Deleting PostgreSQL database and user: '$user'"
-        sudo -u postgres psql -d postgres -c \
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$user';" \
-            >/dev/null 2>&1 || true
-        sudo -u postgres psql -d postgres -c "DROP DATABASE IF EXISTS \"$user\";" >/dev/null 2>&1 || true
-        sudo -u postgres psql -d postgres -c "DROP USER IF EXISTS \"$user\";"     >/dev/null 2>&1 || true
-        print_info "PostgreSQL database and user deleted."
-    else
-        print_info "PostgreSQL database and user preserved."
+    if is_odoo_instance "$user" || id "$user" &>/dev/null || is_partial_install "$user"; then
+        print_error "Instance '$user' still exists after deletion — installation aborted."
     fi
-
-    # Remove Nginx config if present and reload
-    sudo rm -f "/etc/nginx/sites-available/$user"
-    sudo rm -f "/etc/nginx/sites-enabled/$user"
-    if command -v nginx &>/dev/null && sudo nginx -t >/dev/null 2>&1; then
-        sudo systemctl reload nginx 2>/dev/null || true
-        print_info "Nginx reloaded."
-    fi
-
-    # Remove Nginx static cache
-    sudo rm -rf "/var/cache/nginx/odoo_static_${user}"
-    print_info "Nginx static cache removed."
-
-    # Remove logrotate config
-    sudo rm -f "/etc/logrotate.d/${user}-odoo"
-    print_info "Logrotate config removed."
-
-    # Remove manifest JSON files (mirrors delete_odoo.sh's step_remove_manifests)
-    local _manifests
-    _manifests=$(ls "$MANIFEST_DIR/${user}_"*"_manifest.json" 2>/dev/null || true)
-    if [ -n "$_manifests" ]; then
-        while IFS= read -r _mf; do
-            [[ -z "$_mf" ]] && continue
-            sudo rm -f "$_mf"
-        done <<< "$_manifests"
-        print_info "Manifest JSON files removed."
-    fi
-
-    # Remove UFW deny rule added by Nginx setup
-    if [[ -n "$oe_port" ]]; then
-        sudo ufw delete deny "$oe_port" 2>/dev/null || true
-        print_info "UFW rule for port $oe_port cleaned up."
-    fi
-
-    print_info "Instance '$user' removed successfully."
+    print_info "Instance '$user' removed — continuing with a fresh installation."
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -395,9 +558,30 @@ gather_inputs() {
             OE_USER=""
             continue
         fi
-        if check_instance_exists "$OE_USER"; then
+        if is_reserved_name "$OE_USER"; then
+            print_warn "'$OE_USER' is a system directory name (/$OE_USER) and cannot be used as an instance name."
+            OE_USER=""
+            continue
+        fi
+        if home_path_conflict "$OE_USER"; then
+            print_warn "/$OE_USER already exists and is not an Odoo instance — choose another name."
+            OE_USER=""
+            continue
+        fi
+        if check_instance_exists "$OE_USER" || is_partial_install "$OE_USER"; then
             echo ""
-            if is_odoo_instance "$OE_USER"; then
+            if is_partial_install "$OE_USER" && ! is_odoo_instance "$OE_USER"; then
+                print_warn "A previous installation of '$OE_USER' did not finish."
+                echo "  What would you like to do?"
+                echo "    1) Clean it up and install again"
+                echo "    2) Enter a different instance name"
+                read -rp "  Choice (1/2): " CONFLICT_CHOICE
+                case $CONFLICT_CHOICE in
+                    1) handle_existing_instance "$OE_USER"; break ;;
+                    2) OE_USER=""; continue ;;
+                    *) print_warn "Invalid choice. Please enter 1 or 2."; OE_USER=""; continue ;;
+                esac
+            elif is_odoo_instance "$OE_USER"; then
                 print_warn "Instance '$OE_USER' already exists!"
                 echo "  What would you like to do?"
                 echo "    1) Delete the existing instance and reinstall"
@@ -422,19 +606,33 @@ gather_inputs() {
 
     # ── Odoo Version ───────────────────────────────────────────────────────
     print_section "Odoo Version"
-    echo "    1) 19.0  — Latest"
-    echo "    2) 18.0  — Stable (recommended)"
-    echo "    3) 17.0  — LTS"
+    local _py
+    _py=$(get_python_version)
+    echo "    1) 20.0  — Latest (requires Python 3.12+ / Ubuntu 24.04+)"
+    echo "    2) 19.0  — Stable"
+    echo "    3) 18.0  — Stable"
+    echo "    4) 17.0  — Older stable"
+    echo ""
+    echo "  Server Python: $_py"
     echo ""
     while true; do
-        read -rp "  Select version (1-3): " VER_CHOICE
+        read -rp "  Select version (1-4): " VER_CHOICE
         case $VER_CHOICE in
-            1) OE_VERSION="19.0"; break ;;
-            2) OE_VERSION="18.0"; break ;;
-            3) OE_VERSION="17.0"; break ;;
-            *) print_warn "Please select 1, 2, or 3." ;;
+            1) OE_VERSION="20.0" ;;
+            2) OE_VERSION="19.0" ;;
+            3) OE_VERSION="18.0" ;;
+            4) OE_VERSION="17.0" ;;
+            *) print_warn "Please select 1, 2, 3 or 4."; continue ;;
         esac
+        if ! check_odoo_python_compat "$OE_VERSION"; then
+            print_warn "Odoo $OE_VERSION requires Python $(odoo_min_python "$OE_VERSION")+, but this server has Python $_py."
+            print_warn "Choose an older Odoo version, or upgrade the server to Ubuntu 24.04+."
+            OE_VERSION=""
+            continue
+        fi
+        break
     done
+    warn_if_python_too_new
     print_info "Selected Odoo version: $OE_VERSION"
 
     # ── HTTP Port ──────────────────────────────────────────────────────────
@@ -453,11 +651,11 @@ gather_inputs() {
         fi
         break
     done
-    LONGPOLLING_PORT=$((OE_PORT + 3))
-    if check_port_in_use "$LONGPOLLING_PORT"; then
-        print_warn "Longpolling port $LONGPOLLING_PORT is in use. Live features may not work."
+    GEVENT_PORT=$((OE_PORT + 3))
+    if check_port_in_use "$GEVENT_PORT"; then
+        print_warn "Gevent/WebSocket port $GEVENT_PORT is in use. Live features may not work."
     fi
-    print_info "HTTP port: $OE_PORT  |  Longpolling port: $LONGPOLLING_PORT"
+    print_info "HTTP port: $OE_PORT  |  Gevent/WebSocket port: $GEVENT_PORT"
 
     # ── Nginx ──────────────────────────────────────────────────────────────
     print_section "Nginx Reverse Proxy"
@@ -465,11 +663,32 @@ gather_inputs() {
     NGINX_CHOICE=$(echo "$NGINX_CHOICE" | tr '[:upper:]' '[:lower:]')
 
     if [[ "$NGINX_CHOICE" == "y" || "$NGINX_CHOICE" == "yes" ]]; then
-        read -rp "  Domain name [default: $SERVER_IP]: " NGINX_DOMAIN
-        NGINX_DOMAIN="${NGINX_DOMAIN:-$SERVER_IP}"
+        while true; do
+            read -rp "  Domain name (leave empty to use server IP $SERVER_IP): " NGINX_DOMAIN
+            NGINX_DOMAIN="${NGINX_DOMAIN:-$SERVER_IP}"
+            validate_domain "$NGINX_DOMAIN" && break
+            print_warn "Invalid domain. Example: erp.example.com"
+        done
 
-        read -rp "  Enable Let's Encrypt SSL? (y/N): " SSL_CHOICE
-        SSL_CHOICE=$(echo "$SSL_CHOICE" | tr '[:upper:]' '[:lower:]')
+        if is_ip_address "$NGINX_DOMAIN"; then
+            # No domain → nothing to hide behind Cloudflare, and Let's Encrypt
+            # cannot issue a certificate for a bare IP.
+            CLOUDFLARE_LOCK="false"
+            SSL_CHOICE="n"
+            print_info "No domain — Cloudflare lock and Let's Encrypt SSL are not applicable."
+        else
+            if [[ "$CLOUDFLARE_LOCK" == "auto" ]]; then
+                echo ""
+                echo "  Cloudflare hides this server's real IP. When enabled, ports 80/443"
+                echo "  accept traffic ONLY from Cloudflare — the DNS record must be proxied"
+                echo "  (orange cloud), otherwise the site will be unreachable."
+                read -rp "  Is this domain proxied through Cloudflare? (Y/n): " _CF_ANS
+                _CF_ANS=$(echo "${_CF_ANS:-y}" | tr '[:upper:]' '[:lower:]')
+                if [[ "$_CF_ANS" =~ ^(y|yes)$ ]]; then CLOUDFLARE_LOCK="true"; else CLOUDFLARE_LOCK="false"; fi
+            fi
+            read -rp "  Enable Let's Encrypt SSL? (y/N): " SSL_CHOICE
+            SSL_CHOICE=$(echo "$SSL_CHOICE" | tr '[:upper:]' '[:lower:]')
+        fi
 
         if [[ "$SSL_CHOICE" == "y" || "$SSL_CHOICE" == "yes" ]]; then
             while true; do
@@ -484,47 +703,28 @@ gather_inputs() {
 
     # ── wkhtmltopdf ────────────────────────────────────────────────────────
     print_section "PDF Rendering (wkhtmltopdf)"
-    echo "  Odoo includes a built-in PDF renderer that works out of the box."
-    echo "  wkhtmltopdf is an optional tool that may improve PDF quality"
-    echo "  for complex reports, but it is deprecated (last release: 2023)."
+    echo "  wkhtmltopdf is the PDF engine used by Odoo 17–20. Without it,"
+    echo "  PDF reports and invoices (including ZATCA invoices) cannot be"
+    echo "  generated. The patched-Qt 0.12.6.1 build is installed."
     echo ""
     local _WK_CODENAME _WK_ARCH
     _WK_CODENAME=$(lsb_release -cs 2>/dev/null || echo "unknown")
     _WK_ARCH=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
 
-    if [[ "${_WK_CODENAME}_${_WK_ARCH}" =~ ^jammy_(amd64|arm64)$ ]]; then
-        # ── Supported system ──
-        read -rp "  Install wkhtmltopdf? (y/N): " WKHTML_CHOICE
-        WKHTML_CHOICE=$(echo "$WKHTML_CHOICE" | tr '[:upper:]' '[:lower:]')
-        if [[ "$WKHTML_CHOICE" =~ ^(y|yes)$ ]]; then
-            INSTALL_WKHTMLTOPDF="True"
-            print_info "wkhtmltopdf will be installed."
-        else
-            INSTALL_WKHTMLTOPDF="False"
-            print_info "Skipping wkhtmltopdf — Odoo built-in PDF renderer will be used."
-        fi
+    if [[ ! "$_WK_CODENAME" =~ ^(jammy|noble)$ ]]; then
+        print_warn "Ubuntu '${_WK_CODENAME}' has not been tested with wkhtmltopdf — the Jammy build will be attempted."
+    fi
+    if [[ ! "$_WK_ARCH" =~ ^(amd64|arm64)$ ]]; then
+        print_warn "No wkhtmltopdf build for architecture '${_WK_ARCH}' — it will be skipped."
+    fi
+    read -rp "  Install wkhtmltopdf? (Y/n): " WKHTML_CHOICE
+    WKHTML_CHOICE=$(echo "${WKHTML_CHOICE:-y}" | tr '[:upper:]' '[:lower:]')
+    if [[ "$WKHTML_CHOICE" =~ ^(y|yes)$ ]]; then
+        INSTALL_WKHTMLTOPDF="True"
+        print_info "wkhtmltopdf will be installed."
     else
-        # ── Unsupported system — show detailed warning ──
-        echo "  ┌──────────────────────────────────────────────────────────────┐"
-        echo "  │  ⚠️  WARNING: No Official Package for Your System            │"
-        echo "  ├──────────────────────────────────────────────────────────────┤"
-        printf "  │  %-62s│\n" "  Detected: Ubuntu ${_WK_CODENAME} (${_WK_ARCH})"
-        echo "  │  Official packages exist only for Ubuntu 22.04 (Jammy).     │"
-        echo "  │                                                              │"
-        echo "  │  • Project archived — no updates since May 2023.            │"
-        echo "  │  • Installing on this system may cause dependency errors.   │"
-        echo "  │  • Odoo works perfectly without it (built-in renderer).     │"
-        echo "  └──────────────────────────────────────────────────────────────┘"
-        echo ""
-        read -rp "  Continue installing wkhtmltopdf at your own risk? (y/N): " WKHTML_CHOICE
-        WKHTML_CHOICE=$(echo "$WKHTML_CHOICE" | tr '[:upper:]' '[:lower:]')
-        if [[ "$WKHTML_CHOICE" =~ ^(y|yes)$ ]]; then
-            INSTALL_WKHTMLTOPDF="True"
-            print_warn "wkhtmltopdf installation will be attempted at your own risk."
-        else
-            INSTALL_WKHTMLTOPDF="False"
-            print_info "Skipping wkhtmltopdf — Odoo built-in PDF renderer will be used."
-        fi
+        INSTALL_WKHTMLTOPDF="False"
+        print_warn "Skipping wkhtmltopdf — PDF reports will NOT work until it is installed."
     fi
 
     # ── queue_job (OCA) ───────────────────────────────────────────────────
@@ -549,29 +749,34 @@ gather_inputs() {
 # ─────────────────────────────────────────────────────────────────────────────
 validate_configuration() {
     echo ""
-    echo -e "${BLUE}╔══════════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${BLUE}║                      Installation Summary                       ║${NC}"
-    echo -e "${BLUE}╠══════════════════════════════════════════════════════════════════╣${NC}"
-    printf  "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "Instance Name"     "$OE_USER"
-    printf  "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "Odoo Version"      "$OE_VERSION"
-    printf  "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "HTTP Port"         "$OE_PORT"
-    printf  "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "Longpolling Port"  "$LONGPOLLING_PORT"
+    box_top
+    box_title "Installation Summary"
+    box_mid
+    box_row "Instance Name"  "$OE_USER"
+    box_row "Odoo Version"   "$OE_VERSION"
+    box_row "HTTP Port"      "$OE_PORT"
+    box_row "Gevent/WS Port" "$GEVENT_PORT"
+    box_row "Python"         "$(get_python_version)"
+    local _wrk_disp="0 (threaded mode)"; (( OE_WORKERS > 0 )) && _wrk_disp="$OE_WORKERS (+1 cron, +gevent)"
+    box_row "Workers"        "$_wrk_disp"
     local _nginx_disp="No"; [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]] && _nginx_disp="Yes"
-    printf  "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "Nginx"             "$_nginx_disp"
+    box_row "Nginx"          "$_nginx_disp"
     if [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
-        printf "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "Domain"           "$NGINX_DOMAIN"
+        box_row "Domain"     "$NGINX_DOMAIN"
+        local _cf_disp="No (80/443 open to all)"; [[ "$CLOUDFLARE_LOCK" == "true" ]] && _cf_disp="Yes (80/443 Cloudflare IPs only)"
+        box_row "Cloudflare Lock" "$_cf_disp"
         if [[ "$SSL_CHOICE" =~ ^(y|yes)$ ]]; then
-            printf "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "SSL"           "Let's Encrypt"
-            printf "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "SSL Email"     "$LETSENCRYPT_EMAIL"
+            box_row "SSL"       "Let's Encrypt"
+            box_row "SSL Email" "$LETSENCRYPT_EMAIL"
         else
-            printf "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "SSL"           "None"
+            box_row "SSL"       "None"
         fi
     fi
-    local _wk_disp="No (built-in renderer)"; [[ "$INSTALL_WKHTMLTOPDF" == "True" ]] && _wk_disp="Yes (if supported)"
-    printf  "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "wkhtmltopdf"      "$_wk_disp"
+    if [[ "$INSTALL_WKHTMLTOPDF" == "True" ]]; then box_row "wkhtmltopdf" "Yes"
+    else box_row "wkhtmltopdf" "No - PDF reports will NOT work" "$YELLOW"; fi
     local _qj_disp="No"; [[ "$INSTALL_QUEUE_JOB" == "True" ]] && _qj_disp="Yes"
-    printf  "${BLUE}║${NC}  %-22s : %-40s ${BLUE}║${NC}\n" "queue_job"        "$_qj_disp"
-    echo -e "${BLUE}╚══════════════════════════════════════════════════════════════════╝${NC}"
+    box_row "queue_job"      "$_qj_disp"
+    box_bottom
     echo ""
 
     if [[ "$CONFIG_MODE" == "non-interactive" ]]; then
@@ -624,85 +829,112 @@ step_check_ubuntu() {
 }
 
 step_update_system() {
-    sudo apt update -y
-    sudo apt full-upgrade -y
-    sudo apt autoremove -y
-    sudo apt autoclean -y
+    sudo apt-get update -y
+    sudo apt-get full-upgrade -y
+    sudo apt-get autoremove -y
+    sudo apt-get autoclean -y
     print_info "System packages updated."
 }
 
 step_install_packages() {
-    sudo apt install -y \
-        curl wget gnupg apt-transport-https git build-essential \
-        libxslt-dev libzip-dev libldap2-dev libsasl2-dev \
-        libjpeg-dev libpng-dev gdebi libpq-dev \
-        fonts-dejavu-core fonts-font-awesome fonts-roboto-unhinted \
-        adduser lsb-base vim \
+    # Required — the install fails if any of these is missing.
+    #   libmagic1 : needed by python-magic (Odoo 19+)
+    sudo apt-get install -y \
+        curl wget gnupg ca-certificates git build-essential \
+        libxml2-dev libxslt1-dev libzip-dev libldap2-dev libsasl2-dev \
+        libjpeg-dev libpng-dev libpq-dev libffi-dev libssl-dev libmagic1 \
+        adduser vim \
         python3 python3-dev python3-venv python3-wheel \
-        lsb-release
+        lsb-release \
+        || print_error "Failed to install required system packages."
+
+    # Fonts from Odoo's debian/control (PDF rendering). Package names change
+    # between Ubuntu releases (gsfonts is transitional/removed on newer ones),
+    # so each is installed only if the archive still provides it.
+    #   fonts-noto-core : Noto Naskh/Kufi Arabic — Arabic text in PDF reports
+    local OPTIONAL_PKGS=(fonts-dejavu-core fonts-noto-core fonts-inconsolata
+                         fonts-font-awesome fonts-roboto-unhinted gsfonts)
+    local AVAILABLE=() p
+    for p in "${OPTIONAL_PKGS[@]}"; do
+        if apt-cache show "$p" &>/dev/null; then
+            AVAILABLE+=("$p")
+        else
+            print_warn "Package '$p' not available on this Ubuntu release — skipped."
+        fi
+    done
+    if [[ ${#AVAILABLE[@]} -gt 0 ]]; then
+        sudo apt-get install -y "${AVAILABLE[@]}" \
+            || print_warn "Some font packages failed to install — PDF fonts may differ."
+    fi
     print_info "System packages installed."
 }
 
+NODE_MAJOR=22   # Node.js 22 LTS (Node 20 reached end-of-life in April 2026)
+
 step_install_nodejs() {
-    curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - \
+    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash - \
         || print_error "Failed to add NodeSource repository."
-    sudo apt install -y nodejs || print_error "Failed to install Node.js 20."
+    sudo apt-get install -y nodejs || print_error "Failed to install Node.js ${NODE_MAJOR}."
     sudo npm install -g rtlcss || print_error "Failed to install rtlcss."
-    print_info "Node.js 20 LTS and rtlcss installed."
+    print_info "Node.js $(node --version 2>/dev/null) and rtlcss installed."
 }
 
 step_install_wkhtmltopdf() {
     if [[ "$INSTALL_WKHTMLTOPDF" != "True" ]]; then
-        print_info "wkhtmltopdf skipped — Odoo built-in PDF renderer will be used."
+        print_warn "wkhtmltopdf skipped — PDF reports will NOT work until it is installed."
         return
     fi
 
-    local CODENAME ARCH WKHTML_URL WKHTML_DEB
+    # Already installed (shared by all instances on this server)?
+    if command -v wkhtmltopdf &>/dev/null && wkhtmltopdf --version 2>/dev/null | grep -q "with patched qt"; then
+        print_info "wkhtmltopdf already installed: $(wkhtmltopdf --version 2>/dev/null | head -n1)"
+        return
+    fi
+
+    local CODENAME ARCH WKHTML_URL WKHTML_DEB WKHTML_SHA256 got
     CODENAME=$(lsb_release -cs 2>/dev/null || echo "unknown")
     ARCH=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
-    WKHTML_DEB="/tmp/wkhtmltox_${OE_USER}.deb"
+    work_tmp
+    WKHTML_DEB="$WORK_TMP/wkhtmltox.deb"
     local BASE_URL="https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3"
 
-    case "${CODENAME}_${ARCH}" in
-        jammy_amd64)
-            WKHTML_URL="${BASE_URL}/wkhtmltox_0.12.6.1-3.jammy_amd64.deb"
-            ;;
-        jammy_arm64)
-            WKHTML_URL="${BASE_URL}/wkhtmltox_0.12.6.1-3.jammy_arm64.deb"
-            ;;
-        *_amd64)
-            # User chose to proceed at own risk on unsupported amd64 system
-            print_warn "No official package for '${CODENAME}'. Attempting jammy_amd64 build at your own risk..."
-            WKHTML_URL="${BASE_URL}/wkhtmltox_0.12.6.1-3.jammy_amd64.deb"
-            ;;
-        *_arm64)
-            # User chose to proceed at own risk on unsupported arm64 system
-            print_warn "No official package for '${CODENAME}'. Attempting jammy_arm64 build at your own risk..."
-            WKHTML_URL="${BASE_URL}/wkhtmltox_0.12.6.1-3.jammy_arm64.deb"
-            ;;
+    # The last official build targets Jammy; the same package installs on
+    # Noble (24.04) too — apt resolves its dependencies (xfonts-*, libssl3…).
+    # The release is final (2023), so its checksums are pinned: a package that
+    # was replaced or corrupted on the way is never installed as root.
+    case "$ARCH" in
+        amd64) WKHTML_SHA256="4f723b2691ad8638a9df960e0421d346d7315083e3583a334f33362280ddba15" ;;
+        arm64) WKHTML_SHA256="2095f20256661ebf0983b9311168596c9d012666e21a94bc24f304db6ac69ec5" ;;
+    esac
+    case "$ARCH" in
+        amd64|arm64) WKHTML_URL="${BASE_URL}/wkhtmltox_0.12.6.1-3.jammy_${ARCH}.deb" ;;
         *)
-            print_warn "wkhtmltopdf: unsupported architecture '${ARCH}'. Skipping."
-            print_warn "Odoo built-in PDF renderer will be used instead."
+            print_warn "wkhtmltopdf: no build for architecture '${ARCH}'. Skipping — PDF reports will NOT work."
             return
             ;;
     esac
+    [[ "$CODENAME" =~ ^(jammy|noble)$ ]] || \
+        print_warn "Ubuntu '${CODENAME}' not tested with wkhtmltopdf — trying the Jammy build."
 
-    # Ensure gdebi is available before attempting installation
-    if ! command -v gdebi &>/dev/null; then
-        print_step "Installing gdebi-core (required for .deb installation)..."
-        sudo apt-get install -y -q gdebi-core \
-            || { print_warn "Could not install gdebi-core. Skipping wkhtmltopdf."; return; }
-    fi
-
-    print_step "Downloading wkhtmltopdf for Ubuntu ${CODENAME} / ${ARCH}..."
+    print_step "Downloading wkhtmltopdf (jammy build) for Ubuntu ${CODENAME} / ${ARCH}..."
     if ! wget -q "$WKHTML_URL" -O "$WKHTML_DEB"; then
-        print_warn "Failed to download wkhtmltopdf. Skipping — built-in PDF renderer will be used."
+        print_warn "Failed to download wkhtmltopdf. PDF reports will NOT work until it is installed."
         rm -f "$WKHTML_DEB"
         return
     fi
 
-    if ! sudo gdebi -n "$WKHTML_DEB"; then
-        print_warn "Failed to install wkhtmltopdf (dependency error likely). Skipping — built-in PDF renderer will be used."
+    got=$(sha256sum "$WKHTML_DEB" | awk '{print $1}')
+    if [[ "$got" != "$WKHTML_SHA256" ]]; then
+        print_warn "wkhtmltopdf package checksum mismatch — NOT installed (expected ${WKHTML_SHA256:0:16}…, got ${got:0:16}…)."
+        print_warn "PDF reports will NOT work until wkhtmltopdf is installed."
+        rm -f "$WKHTML_DEB"
+        return
+    fi
+    print_security "wkhtmltopdf package checksum verified (sha256)."
+
+    # apt-get installs a local .deb and pulls its dependencies (replaces gdebi)
+    if ! sudo apt-get install -y "$WKHTML_DEB"; then
+        print_warn "Failed to install wkhtmltopdf (dependency error). PDF reports will NOT work until it is installed."
         rm -f "$WKHTML_DEB"
         return
     fi
@@ -731,8 +963,8 @@ step_setup_postgresql() {
         echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] \
 http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
-        sudo apt update -y
-        sudo apt install -y postgresql-16 || print_error "Failed to install PostgreSQL 16."
+        sudo apt-get update -y
+        sudo apt-get install -y postgresql-16 || print_error "Failed to install PostgreSQL 16."
         print_info "PostgreSQL 16 installed."
     fi
 }
@@ -783,8 +1015,6 @@ step_clone_odoo() {
     if [ -d "$OE_HOME_EXT" ]; then
         print_warn "Odoo source directory exists. Skipping clone."
     else
-        [[ "$OE_VERSION" == "19.0" ]] && \
-            print_warn "Odoo 19.0 is a development branch — may be unstable or not yet available."
         sudo -u "$OE_USER" git clone --depth 1 --branch "$OE_VERSION" \
             https://github.com/odoo/odoo "$OE_HOME_EXT" \
             || print_error "Failed to clone Odoo $OE_VERSION. The branch may not exist yet."
@@ -797,6 +1027,24 @@ step_create_addons_dir() {
     print_info "Custom addons directory: /$OE_USER/custom/addons"
 }
 
+# Reinstall with kept databases: put back the filestore that
+# delete_odoo.sh --keep-db moved aside (ownership fixed by step_set_permissions).
+step_restore_kept_filestore() {
+    local kept="$KEPT_FILESTORE_DIR/$OE_USER"
+    if [ ! -d "$kept" ]; then
+        print_info "No kept filestore for '$OE_USER' — nothing to restore."
+        return
+    fi
+    local fs_parent="/$OE_USER/.local/share/Odoo"
+    sudo mkdir -p "$fs_parent"
+    if [ -e "$fs_parent/filestore" ]; then
+        print_warn "Filestore already exists at $fs_parent/filestore — kept copy left in $kept."
+        return
+    fi
+    sudo mv "$kept" "$fs_parent/filestore"
+    print_info "Restored kept filestore → $fs_parent/filestore"
+}
+
 step_install_queue_job() {
     if [[ "$INSTALL_QUEUE_JOB" != "True" ]]; then
         print_info "queue_job skipped."
@@ -805,7 +1053,7 @@ step_install_queue_job() {
 
     local ADDONS_DIR="/$OE_USER/custom/addons"
     local QJ_DIR="$ADDONS_DIR/queue_job"
-    local TMP_CLONE="/tmp/oca_queue_${OE_USER}"
+    local TMP_CLONE
 
     if [ -d "$QJ_DIR" ]; then
         print_warn "queue_job already present at $QJ_DIR — skipping clone."
@@ -813,7 +1061,9 @@ step_install_queue_job() {
     fi
 
     print_step "Cloning OCA queue_job (branch $OE_VERSION)..."
-    rm -rf "$TMP_CLONE"
+    work_tmp
+    TMP_CLONE=$(mktemp -d "$WORK_TMP/oca_queue.XXXXXX")
+    chown "$OE_USER:$OE_USER" "$TMP_CLONE"
     if sudo -u "$OE_USER" git clone --depth 1 --branch "$OE_VERSION" \
             https://github.com/OCA/queue "$TMP_CLONE" 2>/dev/null; then
         sudo -u "$OE_USER" cp -r "$TMP_CLONE/queue_job" "$QJ_DIR"
@@ -840,35 +1090,53 @@ step_create_venv() {
     print_info "Upgrading pip, setuptools, and wheel..."
     sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install --upgrade pip setuptools wheel
 
-    print_info "Installing extra required packages..."
-    sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install qifparse python-escpos pillow
     print_info "Python virtual environment ready: $VENV_PATH"
 }
 
 step_install_python_deps() {
     local VENV_PATH="/$OE_USER/venv"
-    local REQ_FILE="/tmp/odoo_reqs_${OE_USER}.txt"
-    local REQ_URL="https://github.com/odoo/odoo/raw/${OE_VERSION}/requirements.txt"
+    local REQ_FILE
+    local SRC_REQ="/$OE_USER/${OE_USER}-server/requirements.txt"
+    work_tmp
+    REQ_FILE="$WORK_TMP/odoo_requirements.txt"
 
-    wget -q "$REQ_URL" -O "$REQ_FILE" || print_error "Failed to download requirements.txt"
+    # Use the requirements.txt of the exact source tree we just cloned (no
+    # second download, always matches the installed Odoo version).
+    [ -f "$SRC_REQ" ] || print_error "requirements.txt not found in Odoo source: $SRC_REQ"
+    cp "$SRC_REQ" "$REQ_FILE"
 
-    # cbor2==5.4.2 in requirements.txt is broken on Python 3.10 — its setup.py
-    # calls pkg_resources which is missing even with --no-build-isolation on newer pip.
-    # Fix: replace the pinned broken version with cbor2>=5.4.6 which ships a proper
-    # wheel and installs cleanly on Python 3.10 without any build step.
-    sed -i 's/^cbor2==.*/cbor2>=5.4.6/' "$REQ_FILE"
-    print_info "cbor2 version unpinned to >=5.4.6 (fixes Python 3.10 build failure)"
+    # ── Python 3.10 (Ubuntu 22.04) fixes ──────────────────────────────────
+    # Odoo pins these old versions for the Debian/Ubuntu *system* packages.
+    # From pip they have no Python 3.10 wheels and fail to compile with the
+    # current pip/setuptools/Cython. Each sed targets only the exact pinned
+    # line, and the environment markers are kept, so on Python 3.12+ these
+    # lines are never selected and the official pins stay untouched.
+    #   gevent  21.8.0      → 23.9.1  (needs greenlet >= 2.0)
+    #   greenlet 1.1.2      → 2.0.2
+    #   cbor2   5.4.2[.post1] → 5.4.6 (old setup.py imports pkg_resources)
+    sed -i -E \
+        -e 's/^gevent==21\.8\.0([ ;])/gevent==23.9.1\1/' \
+        -e 's/^greenlet==1\.1\.2([ ;])/greenlet==2.0.2\1/' \
+        -e 's/^cbor2==5\.4\.2(\.post1)?([ ;])/cbor2==5.4.6\2/' \
+        "$REQ_FILE"
+    if [[ "$("$VENV_PATH/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')" == "3.10" ]]; then
+        print_warn "Python 3.10: using gevent 23.9.1 / greenlet 2.0.2 / cbor2 5.4.6 (official pins do not build via pip)."
+    fi
 
-    # Fix known gevent compatibility issue on Odoo 17.x and 18.x
-    if [[ "$OE_VERSION" =~ ^1[7-8]\.0$ ]]; then
-        print_warn "Detected Odoo $OE_VERSION -- pinning gevent to 23.9.1 for compatibility."
-        sed -i '/gevent/d' "$REQ_FILE"
-        sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install -r "$REQ_FILE" \
-            || print_error "Failed to install Python dependencies. Check the output above."
-        sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install "gevent==23.9.1"
-    else
-        sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install -r "$REQ_FILE" \
-            || print_error "Failed to install Python dependencies. Check the output above."
+    sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install -r "$REQ_FILE" \
+        || print_error "Failed to install Python dependencies. Check the output above."
+
+    # Extras (bank QIF import, POS receipt printers) — installed AFTER Odoo's
+    # pinned requirements, so pip keeps Odoo's Pillow/qrcode versions instead
+    # of installing the latest ones first and downgrading them again.
+    print_info "Installing extra packages (qifparse, python-escpos)..."
+    sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install qifparse python-escpos \
+        || print_warn "Could not install extra packages (qifparse, python-escpos)."
+
+    # queue_job declares these as external Python dependencies
+    if [[ "$INSTALL_QUEUE_JOB" == "True" ]]; then
+        sudo -u "$OE_USER" "$VENV_PATH/bin/pip" install requests openupgradelib \
+            || print_warn "Could not install queue_job Python deps (requests, openupgradelib)."
     fi
 
     rm -f "$REQ_FILE"
@@ -891,21 +1159,58 @@ step_create_config() {
 
     sudo install -m 640 -o "$OE_USER" -g "$OE_USER" /dev/null "$CONFIG_FILE"
 
+    # http_interface: always explicit. Odoo 20 defaults to 127.0.0.1 (19 warns
+    # when unset). Behind Nginx bind to loopback so the Odoo ports are never
+    # reachable from outside; without Nginx listen on all interfaces.
+    local HTTP_INTERFACE="0.0.0.0"
+    [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]] && HTTP_INTERFACE="127.0.0.1"
+
+    # gevent_port replaces longpolling_port (alias removed in Odoo 18 — it is
+    # silently ignored there, so every instance would fall back to 8072).
     sudo tee "$CONFIG_FILE" > /dev/null <<EOF
 [options]
 admin_passwd       = ${OE_SUPERADMIN}
+http_interface     = ${HTTP_INTERFACE}
 http_port          = ${OE_PORT}
-longpolling_port   = ${LONGPOLLING_PORT}
+gevent_port        = ${GEVENT_PORT}
 logfile            = /var/log/${OE_USER}/${OE_USER}-server.log
 addons_path        = ${OE_HOME_EXT}/addons,/$OE_USER/custom/addons
+workers            = ${OE_WORKERS}
 EOF
+
+    if (( OE_WORKERS > 0 )); then
+        # Prefork mode.
+        #  • Time: Odoo's default CPU/real limits (60 s / 120 s) kill large PDF
+        #    reports and imports — raised.
+        #  • Memory: Odoo's defaults (soft 2 GB / hard 2.5 GB PER worker) do not
+        #    match the ~350 MB/worker sizing of resolve_workers — 6 workers could
+        #    reach 15 GB and trigger the kernel OOM killer. Odoo's documented
+        #    values: a worker above 600 MB is recycled after its request; one
+        #    above 1.6 GB is stopped at once.
+        #  • DB pool: db_maxconn defaults to 64 PER process; (workers + cron +
+        #    gevent) × 64 is far above PostgreSQL's max_connections = 100. A
+        #    worker serves one request at a time — 16 is plenty.
+        sudo tee -a "$CONFIG_FILE" > /dev/null <<EOF
+max_cron_threads   = 1
+limit_time_cpu     = 600
+limit_time_real    = 1200
+limit_memory_soft  = 629145600
+limit_memory_hard  = 1677721600
+db_maxconn         = 16
+EOF
+        print_info "Prefork mode: workers = ${OE_WORKERS}, max_cron_threads = 1, memory 600 MB soft / 1.6 GB hard, db_maxconn = 16."
+    fi
 
     if [[ "$INSTALL_QUEUE_JOB" == "True" ]]; then
         # queue_job's jobrunner thread only starts if it is loaded as a server-wide
         # module (imported at process boot, before any per-database install state
         # is checked) - see step_install_queue_job for where the addon is cloned.
-        echo "server_wide_modules = web,queue_job" | sudo tee -a "$CONFIG_FILE" > /dev/null
-        print_info "server_wide_modules = web,queue_job added to config."
+        # Odoo 19+ default is base,rpc,web — dropping 'rpc' would disable the
+        # XML-RPC/JSON-RPC external API, so keep the version's defaults.
+        local SWM="base,web,queue_job"
+        version_ge "$OE_VERSION" "19.0" && SWM="base,rpc,web,queue_job"
+        echo "server_wide_modules = ${SWM}" | sudo tee -a "$CONFIG_FILE" > /dev/null
+        print_info "server_wide_modules = ${SWM} added to config."
     fi
 
     print_info "Config file: $CONFIG_FILE"
@@ -951,26 +1256,30 @@ step_start_service() {
     print_step "Waiting for Odoo service to become active (up to 60s)..."
     wait_for_service_active "${OE_USER}-server" \
         || print_error "Odoo service did not start within 60 seconds. Run: journalctl -u ${OE_USER}-server -n 50"
+    # "active" only means the process started. On the first start Odoo also
+    # compiles its whole source tree, so wait until it really accepts
+    # connections before reporting success.
+    wait_for_http_port "$OE_PORT"
 }
 
-step_configure_nginx() {
-    if ! check_nginx_installed; then
-        print_step "Installing Nginx..."
-        sudo apt install -y nginx || print_error "Failed to install Nginx."
-        print_info "Nginx installed."
-    else
-        print_info "Nginx is already installed."
-    fi
+# Poll until something listens on the TCP port (up to 120s). A timeout is a
+# warning, not an error: a slow first start is not a failed installation.
+wait_for_http_port() {
+    local port="$1" i
+    print_step "Waiting for Odoo to accept connections on port $port (up to 120s)..."
+    for i in $(seq 1 60); do
+        if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+            print_info "Odoo is listening on port $port (after $(( (i - 1) * 2 ))s)."
+            return 0
+        fi
+        sleep 2
+    done
+    print_warn "Odoo is running but not listening on port $port yet. Check: sudo tail -n 50 /var/log/${OE_USER}/${OE_USER}-server.log"
+    return 0
+}
 
-    # ── UFW: Enable (if inactive) + Allow HTTP/HTTPS from Cloudflare only ─
-    print_step "Configuring UFW firewall..."
-    if ! sudo ufw status | grep -q "Status: active"; then
-        print_warn "UFW is inactive — enabling it now (port 22/SSH will be allowed first)."
-        sudo ufw allow 22/tcp 2>/dev/null || true
-        sudo ufw --force enable
-        print_security "UFW enabled."
-    fi
-
+# Populate CF_IPV4_LIST / CF_IPV6_LIST (live list, built-in fallback for IPv4).
+_fetch_cloudflare_ips() {
     print_step "Fetching current Cloudflare IP ranges..."
     CF_IPV4_LIST=$(curl -fsSL --max-time 10 https://www.cloudflare.com/ips-v4 2>/dev/null) || {
         print_warn "Could not fetch Cloudflare IPs — using built-in fallback list."
@@ -995,26 +1304,111 @@ step_configure_nginx() {
         print_warn "Could not fetch Cloudflare IPv6 IPs — skipping IPv6 rules."
         CF_IPV6_LIST=""
     }
+}
 
-    print_step "Verifying domain is proxied through Cloudflare..."
-    warn_if_domain_not_behind_cloudflare "$NGINX_DOMAIN"
+# Restrict 80/443 to Cloudflare IPs. Called at the END of step_configure_nginx,
+# after Let's Encrypt, so issuing the certificate never depends on the
+# firewall: it works with the orange cloud ON (validation through Cloudflare)
+# or temporarily OFF during setup (direct validation). Renewals later run with
+# the proxy ON, i.e. from Cloudflare IPs, which this lock allows.
+# Real visitor IP behind Cloudflare. Without this, Nginx and Odoo see a
+# Cloudflare edge IP as the client: logs are useless and Odoo's per-IP login
+# cooldown can lock out real users who share that edge. Trusted only from
+# Cloudflare's ranges, so the header cannot be spoofed by anyone else.
+# Server-wide (http context); odoo-manage cf-refresh rewrites it.
+CF_REALIP_CONF="/etc/nginx/conf.d/cloudflare_realip.conf"
+write_cf_realip_conf() {
+    local tmp cidr
+    tmp=$(mktemp)
+    {
+        echo "# Managed by InstallOdooScript (install_odoo.sh / odoo-manage cf-refresh)."
+        echo "# Real visitor IP from Cloudflare — trusted only from Cloudflare's ranges."
+        echo "real_ip_header CF-Connecting-IP;"
+        for cidr in $CF_IPV4_LIST $CF_IPV6_LIST; do
+            [[ "$cidr" =~ ^[0-9a-fA-F:.]+/[0-9]+$ ]] && echo "set_real_ip_from $cidr;"
+        done
+    } > "$tmp"
+    sudo install -m 644 "$tmp" "$CF_REALIP_CONF"
+    rm -f "$tmp"
+    if sudo nginx -t >/dev/null 2>&1; then
+        sudo systemctl reload nginx
+        print_security "Nginx: real visitor IP restored from Cloudflare (CF-Connecting-IP)."
+    else
+        sudo rm -f "$CF_REALIP_CONF"
+        print_warn "Nginx real-IP config failed the syntax test — not applied (visitor IPs will show as Cloudflare)."
+    fi
+}
 
-    sudo ufw delete allow 'Nginx Full'  2>/dev/null || true
-    sudo ufw delete allow 'Nginx HTTP'  2>/dev/null || true
-    sudo ufw delete allow 'Nginx HTTPS' 2>/dev/null || true
-    sudo ufw delete allow 80/tcp        2>/dev/null || true
-    sudo ufw delete allow 443/tcp       2>/dev/null || true
+apply_cloudflare_lock() {
+    sudo ufw delete allow 'Nginx Full'  >/dev/null 2>&1 || true
+    sudo ufw delete allow 'Nginx HTTP'  >/dev/null 2>&1 || true
+    sudo ufw delete allow 'Nginx HTTPS' >/dev/null 2>&1 || true
+    sudo ufw delete allow 80/tcp        >/dev/null 2>&1 || true
+    sudo ufw delete allow 443/tcp       >/dev/null 2>&1 || true
     while IFS= read -r cfip; do
         [[ -z "$cfip" ]] && continue
-        sudo ufw allow from "$cfip" to any port 80  proto tcp 2>/dev/null || true
-        sudo ufw allow from "$cfip" to any port 443 proto tcp 2>/dev/null || true
+        sudo ufw allow from "$cfip" to any port 80  proto tcp >/dev/null 2>&1 || true
+        sudo ufw allow from "$cfip" to any port 443 proto tcp >/dev/null 2>&1 || true
     done <<< "$CF_IPV4_LIST"
     while IFS= read -r cfip; do
         [[ -z "$cfip" ]] && continue
-        sudo ufw allow from "$cfip" to any port 80  proto tcp 2>/dev/null || true
-        sudo ufw allow from "$cfip" to any port 443 proto tcp 2>/dev/null || true
+        sudo ufw allow from "$cfip" to any port 80  proto tcp >/dev/null 2>&1 || true
+        sudo ufw allow from "$cfip" to any port 443 proto tcp >/dev/null 2>&1 || true
     done <<< "$CF_IPV6_LIST"
     print_security "UFW: HTTP/HTTPS allowed from Cloudflare IPs only (IPv4 + IPv6)."
+    write_cf_realip_conf
+    if [[ "${CF_PROXY_OFF_AT_INSTALL:-false}" == "true" ]]; then
+        print_warn "ACTION REQUIRED: enable the Cloudflare proxy (orange cloud) for"
+        print_warn "'$NGINX_DOMAIN' now — until then the site is unreachable (firewall"
+        print_warn "accepts 80/443 from Cloudflare only)."
+    fi
+}
+
+step_configure_nginx() {
+    if ! check_nginx_installed; then
+        print_step "Installing Nginx..."
+        sudo apt-get install -y nginx || print_error "Failed to install Nginx."
+        print_info "Nginx installed."
+    else
+        print_info "Nginx is already installed."
+    fi
+
+    # ── UFW: Enable (if inactive) + Allow HTTP/HTTPS from Cloudflare only ─
+    print_step "Configuring UFW firewall..."
+    # Always (re)allow the real SSH port(s) BEFORE touching the firewall, so a
+    # server with SSH on a non-standard port is never locked out.
+    local _ssh_ports
+    _ssh_ports=$(detect_ssh_ports)
+    for _p in $_ssh_ports; do
+        sudo ufw allow "${_p}/tcp" >/dev/null 2>&1 || true
+    done
+    print_security "UFW: SSH allowed on port(s): ${_ssh_ports//$'\n'/ }"
+    if ! sudo ufw status | grep -q "Status: active"; then
+        print_warn "UFW is inactive — enabling it now (SSH already allowed)."
+        sudo ufw --force enable
+        print_security "UFW enabled."
+    fi
+
+    if [[ "$CLOUDFLARE_LOCK" != "true" ]]; then
+        # No domain / not proxied → plain public 80/443.
+        # Firewall rules are server-wide: if another instance already locked
+        # 80/443 to Cloudflare, opening them here also exposes that instance.
+        if sudo ufw status 2>/dev/null | grep -qE '^(80|443)(/tcp)?[[:space:]]+ALLOW[[:space:]]+[0-9a-f.:]+/[0-9]+'; then
+            print_warn "This server already restricts 80/443 to Cloudflare IPs (another instance)."
+            print_warn "Opening 80/443 to everyone will also expose the origin IP of those instances."
+            _cf_confirm_continue
+        fi
+        sudo ufw allow 80/tcp  2>/dev/null || true
+        sudo ufw allow 443/tcp 2>/dev/null || true
+        print_security "UFW: HTTP/HTTPS (80/443) open to all (Cloudflare lock not used)."
+    else
+        # The Cloudflare-only lock itself is applied by apply_cloudflare_lock at
+        # the END of this step — AFTER Let's Encrypt — so the certificate can be
+        # issued whether the orange cloud is on or temporarily off during setup.
+        _fetch_cloudflare_ips
+        print_step "Verifying domain is proxied through Cloudflare..."
+        warn_if_domain_not_behind_cloudflare "$NGINX_DOMAIN"
+    fi  # CLOUDFLARE_LOCK
 
     # Ensure www-data exists
     id www-data &>/dev/null || print_error "Nginx user 'www-data' not found."
@@ -1025,10 +1419,29 @@ step_configure_nginx() {
         print_info "Set global client_max_body_size = 1G"
     fi
 
-    # Global: server_tokens off
-    if ! grep -q "server_tokens off;" /etc/nginx/nginx.conf; then
-        sudo sed -i '/http {/a \    server_tokens off;' /etc/nginx/nginx.conf
-        print_info "server_tokens off — Nginx version hidden."
+    # Global: server_tokens off — hide the Nginx version (error pages + Server header).
+    # Ubuntu's nginx.conf ships the line COMMENTED OUT ("# server_tokens off;"):
+    # a plain grep matched the comment and the directive was never enabled.
+    if ! grep -qE '^[[:space:]]*server_tokens[[:space:]]+off;' /etc/nginx/nginx.conf; then
+        if grep -qE '^[[:space:]]*#[[:space:]]*server_tokens[[:space:]]+off;' /etc/nginx/nginx.conf; then
+            sudo sed -i -E 's/^([[:space:]]*)#[[:space:]]*(server_tokens[[:space:]]+off;)/\1\2/' /etc/nginx/nginx.conf
+        else
+            sudo sed -i '/http {/a \    server_tokens off;' /etc/nginx/nginx.conf
+        fi
+        print_security "server_tokens off — Nginx version hidden."
+    fi
+
+    # Remove the "Server: nginx" header entirely (headers-more module, from
+    # Ubuntu's archive). Optional: skipped silently if unavailable.
+    if [ ! -f /etc/nginx/conf.d/hide_server_header.conf ] && \
+       sudo apt-get install -y libnginx-mod-http-headers-more-filter >/dev/null 2>&1; then
+        echo "more_clear_headers Server;" | sudo tee /etc/nginx/conf.d/hide_server_header.conf > /dev/null
+        if sudo nginx -t >/dev/null 2>&1; then
+            print_security "Server header removed (headers-more)."
+        else
+            sudo rm -f /etc/nginx/conf.d/hide_server_header.conf
+            print_warn "headers-more module not usable — Server header shows 'nginx' (no version)."
+        fi
     fi
 
     # ── Default server block: reject direct IP access ────────────────────
@@ -1087,8 +1500,12 @@ WSMAP
 
     local NGINX_SITE="/etc/nginx/sites-available/${OE_USER}"
     local UPSTREAM_MAIN="odoo_${OE_USER}"
-    local UPSTREAM_LP="odoo_${OE_USER}_lp"
+    local UPSTREAM_WS="odoo_${OE_USER}_ws"
     local CACHE_ZONE="static_${OE_USER}"
+    # /websocket: in prefork mode (workers > 0) only the gevent process serves
+    # it; in threaded mode (workers = 0) the main HTTP port does.
+    local WS_TARGET="$UPSTREAM_MAIN"
+    (( OE_WORKERS > 0 )) && WS_TARGET="$UPSTREAM_WS"
 
     sudo tee "$NGINX_SITE" > /dev/null <<NGINXEOF
 # ──────────────────────────────────────────────────────────────────────────
@@ -1101,9 +1518,8 @@ upstream ${UPSTREAM_MAIN} {
     keepalive 32;
 }
 
-upstream ${UPSTREAM_LP} {
-    server 127.0.0.1:${LONGPOLLING_PORT};
-    keepalive 32;
+upstream ${UPSTREAM_WS} {
+    server 127.0.0.1:${GEVENT_PORT};
 }
 
 proxy_cache_path /var/cache/nginx/odoo_static_${OE_USER}
@@ -1146,14 +1562,22 @@ server {
 
     # ── Block Database Manager (security) ───────────────────────────────
     location ~* ^/web/database {
-        deny all;
-        return 403;
+        # Plain-text body: Nginx's default error page names the server software
+        default_type text/plain;
+        return 403 "403 Forbidden\n";
     }
 
     # ── Block Sensitive Files ────────────────────────────────────────────
     location ~* \.(env|git|svn|htaccess|htpasswd|ini|log|sh|sql|conf|bak)\$ {
-        deny all;
-        return 404;
+        default_type text/plain;
+        return 404 "404 Not Found\n";
+    }
+
+    # ── Nginx-generated errors (Odoo down / restarting) without signature ─
+    error_page 502 503 504 = @odoo_unavailable;
+    location @odoo_unavailable {
+        default_type text/plain;
+        return 503 "Service temporarily unavailable. Please try again shortly.\n";
     }
 
     # ── Static Assets (cached) ──────────────────────────────────────────
@@ -1163,6 +1587,8 @@ server {
         proxy_cache_valid 200 7d;
         proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
         proxy_ignore_headers Cache-Control Expires;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header X-Content-Type-Options;
         # Re-declare security headers — Nginx child blocks do NOT inherit
         # add_header from the parent server block when they define their own.
         add_header X-Frame-Options "SAMEORIGIN" always;
@@ -1175,22 +1601,7 @@ server {
 
     # ── WebSocket (Bus, Live Chat, Kitchen Screen, IoT) ─────────────────
     location /websocket {
-        proxy_pass http://${UPSTREAM_MAIN};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection \$connection_upgrade;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_read_timeout 3600;
-        proxy_send_timeout 3600;
-        proxy_buffering off;
-    }
-
-    # ── Longpolling ─────────────────────────────────────────────────────
-    location /longpolling {
-        proxy_pass http://${UPSTREAM_LP};
+        proxy_pass http://${WS_TARGET};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;
@@ -1217,6 +1628,9 @@ server {
         proxy_read_timeout 600;
         proxy_hide_header X-Powered-By;
         proxy_hide_header Server;
+        # Odoo sends these too; drop its copy so each header appears once
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header X-Content-Type-Options;
     }
 
     access_log /var/log/nginx/${OE_USER}_access.log;
@@ -1240,8 +1654,24 @@ server {
 
     # ── Block Database Manager (security) ───────────────────────────────
     location ~* ^/web/database {
-        deny all;
-        return 403;
+        # Plain-text body: Nginx's default error page names the server software
+        default_type text/plain;
+        return 403 "403 Forbidden\n";
+    }
+
+    # WebSocket for installs without SSL (with SSL Certbot redirects to HTTPS)
+    location /websocket {
+        proxy_pass http://${WS_TARGET};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 3600;
+        proxy_send_timeout 3600;
+        proxy_buffering off;
     }
 
     location / {
@@ -1277,8 +1707,15 @@ NGINXEOF
     # ── SSL / Let's Encrypt ────────────────────────────────────────────
     if [[ "$SSL_CHOICE" =~ ^(y|yes)$ ]]; then
         print_step "Requesting SSL certificate from Let's Encrypt..."
-        sudo apt install -y certbot python3-certbot-nginx \
+        sudo apt-get install -y certbot python3-certbot-nginx \
             || print_error "Failed to install Certbot."
+
+        # Cloudflare lock mode: make sure Let's Encrypt can reach port 80 even
+        # if another instance already locked it (proxy OFF → direct validation).
+        # apply_cloudflare_lock removes this rule right after.
+        if [[ "$CLOUDFLARE_LOCK" == "true" ]]; then
+            sudo ufw allow 80/tcp >/dev/null 2>&1 || true
+        fi
 
         if sudo certbot --nginx \
                 --non-interactive --agree-tos \
@@ -1309,13 +1746,17 @@ NGINXEOF
         fi
 
         # Block direct port access when using Nginx+SSL
-        sudo ufw deny "$OE_PORT" 2>/dev/null || true
+        sudo ufw deny "$OE_PORT" >/dev/null 2>&1 || true
         print_info "Direct port $OE_PORT blocked (Nginx handles traffic)."
     else
         NGINX_ACCESS_URL="http://${NGINX_DOMAIN}"
-        sudo ufw deny "$OE_PORT" 2>/dev/null || true
+        sudo ufw deny "$OE_PORT" >/dev/null 2>&1 || true
         print_info "Direct port $OE_PORT blocked (Nginx handles traffic)."
     fi
+
+    # Cloudflare-only firewall — applied last, after the certificate.
+    [[ "$CLOUDFLARE_LOCK" == "true" ]] && apply_cloudflare_lock
+    return 0
 }
 
 step_generate_manifest() {
@@ -1333,7 +1774,11 @@ step_generate_manifest() {
   "instance_name":    "$OE_USER",
   "odoo_version":     "$OE_VERSION",
   "http_port":        $OE_PORT,
-  "longpolling_port": $LONGPOLLING_PORT,
+  "gevent_port":      $GEVENT_PORT,
+  "workers":          $OE_WORKERS,
+  "cloudflare_lock":  $CLOUDFLARE_LOCK,
+  "wkhtmltopdf":      $( [[ "$INSTALL_WKHTMLTOPDF" == "True" ]] && echo true || echo false ),
+  "script_version":   "3.1.0",
   "nginx_enabled":    $NGINX_EN,
   "domain":           "$NGINX_DOMAIN",
   "ssl_enabled":      $SSL_EN,
@@ -1348,8 +1793,25 @@ EOF
 }
 
 step_cleanup() {
-    rm -f "/tmp/odoo_reqs_${OE_USER}.txt" "/tmp/wkhtmltox_${OE_USER}.deb" 2>/dev/null || true
+    [[ -z "$WORK_TMP" ]] || rm -rf "$WORK_TMP"
+    WORK_TMP=""
     print_info "Temporary files removed."
+}
+
+# Management tool (odoo_manage.sh + delete_odoo.sh) → /usr/local/sbin/odoo-manage
+MANAGE_TOOL_INSTALLED=false
+step_install_manage_tool() {
+    if [ ! -f "$SCRIPT_DIR/odoo_manage.sh" ]; then
+        print_warn "odoo_manage.sh not found next to this script — management tool not installed."
+        return 0
+    fi
+    sudo mkdir -p /usr/local/lib/odoo-manage
+    sudo install -m 755 "$SCRIPT_DIR/odoo_manage.sh" /usr/local/lib/odoo-manage/odoo_manage.sh
+    [ -f "$SCRIPT_DIR/delete_odoo.sh" ] && \
+        sudo install -m 755 "$SCRIPT_DIR/delete_odoo.sh" /usr/local/lib/odoo-manage/delete_odoo.sh
+    sudo ln -sf /usr/local/lib/odoo-manage/odoo_manage.sh /usr/local/sbin/odoo-manage
+    MANAGE_TOOL_INSTALLED=true
+    print_info "Management tool installed: sudo odoo-manage"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1364,8 +1826,16 @@ execute_installation() {
     execute_step "Checking Ubuntu version"   step_check_ubuntu
     execute_step "Updating system packages"  step_update_system
     execute_step "Installing system packages" step_install_packages
-    execute_step "Installing Node.js 20 LTS" step_install_nodejs
+    execute_step "Installing Node.js ${NODE_MAJOR} LTS" step_install_nodejs
     execute_step "Installing wkhtmltopdf"    step_install_wkhtmltopdf
+
+    # From here on the instance gets a user, role and files: mark it as an
+    # unfinished installation until the very end (see partial_marker).
+    if ! $DRY_RUN; then
+        mkdir -p "$MANIFEST_DIR"; chmod 700 "$MANIFEST_DIR"
+        date -Iseconds > "$(partial_marker "$OE_USER")"
+        MARKER_CREATED=true
+    fi
 
     print_section "PostgreSQL Setup"
     execute_step "Setting up PostgreSQL 16"  step_setup_postgresql
@@ -1378,6 +1848,7 @@ execute_installation() {
     print_section "Odoo Source & Python"
     execute_step "Cloning Odoo source"       step_clone_odoo
     execute_step "Creating custom addons dir" step_create_addons_dir
+    execute_step "Restoring kept filestore"  step_restore_kept_filestore
     execute_step "Installing queue_job"      step_install_queue_job
     execute_step "Setting permissions"       step_set_permissions
     execute_step "Creating Python venv"      step_create_venv
@@ -1398,6 +1869,22 @@ execute_installation() {
     print_section "Finalization"
     execute_step "Generating manifest"       step_generate_manifest
     execute_step "Cleaning up temp files"    step_cleanup
+    execute_step "Installing management tool" step_install_manage_tool
+    $DRY_RUN || rm -f "$(partial_marker "$OE_USER")"
+
+    # Dry-run: nothing was installed — do not print a fake "Installation
+    # Complete" box with an empty master password.
+    if $DRY_RUN; then
+        echo ""
+        local BOX_C="$YELLOW"
+        box_top
+        box_title "DRY RUN COMPLETE - no changes were made" "🔍"
+        box_bottom
+        echo "  All checks passed. Run the same command without --dry-run"
+        echo "  (with --non-interactive) to perform the installation."
+        echo ""
+        return 0
+    fi
 
     # ── Duration ────────────────────────────────────────────────────────────
     local END_TIME DURATION
@@ -1410,7 +1897,7 @@ execute_installation() {
     echo ""
     if [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
         echo "  [✓] Database manager blocked via Nginx (HTTP + HTTPS)"
-        echo "      location ~* ^/web/database { deny all; return 403; }"
+        echo "      location ~* ^/web/database { return 403; }"
     else
         echo "  [!] Database manager NOT blocked — Nginx not configured."
         echo "      Add to Odoo config:  list_db = False"
@@ -1420,7 +1907,7 @@ execute_installation() {
     echo "  [ ] Optional: Extra hardening via Odoo config (recommended for production):"
     echo "        sudo nano /etc/${OE_USER}-server.conf"
     echo "        # Add:  list_db = False"
-    echo "        #        dbfilter = ^${OE_USER}\$"
+    echo "        #        dbfilter = ^<database_name>\$   (your database name, not the instance name)"
     echo "        sudo systemctl restart ${OE_USER}-server"
     echo ""
     echo "  [ ] Review UFW firewall rules:   sudo ufw status"
@@ -1432,58 +1919,68 @@ execute_installation() {
 
     # ── Final Summary Box ───────────────────────────────────────────────────
     echo ""
-    echo -e "${GREEN}"
-    echo "╔══════════════════════════════════════════════════════════════════╗"
-    echo "║                   ✅  Installation Complete!                    ║"
-    echo "╠══════════════════════════════════════════════════════════════════╣"
-    printf "║  %-22s : %-40s║\n" "Instance Name"     "$OE_USER"
-    printf "║  %-22s : %-40s║\n" "Odoo Version"      "$OE_VERSION"
-    printf "║  %-22s : %-40s║\n" "Service Name"      "${OE_USER}-server"
-    printf "║  %-22s : %-40s║\n" "HTTP Port"         "$OE_PORT"
-    printf "║  %-22s : %-40s║\n" "Longpolling Port"  "$LONGPOLLING_PORT"
-    printf "║  %-22s : %-40s║\n" "Access URL"        "$NGINX_ACCESS_URL"
-    printf "║  %-22s : %-40s║\n" "Config File"       "/etc/${OE_USER}-server.conf"
-    printf "║  %-22s : %-40s║\n" "Log File"          "/var/log/$OE_USER/${OE_USER}-server.log"
-    printf "║  %-22s : %-40s║\n" "Source Code"       "/$OE_USER/${OE_USER}-server"
-    printf "║  %-22s : %-40s║\n" "Custom Addons"     "/$OE_USER/custom/addons"
+    local BOX_C="$GREEN"
+    box_top
+    box_title "Installation Complete" "✅"
+    box_mid
+    box_row "Instance Name"  "$OE_USER"
+    box_row "Odoo Version"   "$OE_VERSION"
+    box_row "Service Name"   "${OE_USER}-server"
+    box_row "HTTP Port"      "$OE_PORT"
+    box_row "Gevent/WS Port" "$GEVENT_PORT"
+    box_row "Access URL"     "$NGINX_ACCESS_URL"
+    box_row "Config File"    "/etc/${OE_USER}-server.conf"
+    box_row "Log File"       "/var/log/$OE_USER/${OE_USER}-server.log"
+    box_row "Source Code"    "/$OE_USER/${OE_USER}-server"
+    box_row "Custom Addons"  "/$OE_USER/custom/addons"
+    box_row "Workers"        "$OE_WORKERS"
     local _qj_final="No"; [[ "$INSTALL_QUEUE_JOB" == "True" ]] && _qj_final="Yes (server-wide)"
-    printf "║  %-22s : %-40s║\n" "queue_job"         "$_qj_final"
-    printf "║  %-22s : %-40s║\n" "Install Time"      "$((DURATION / 60)) min $((DURATION % 60)) sec"
-    echo "╠══════════════════════════════════════════════════════════════════╣"
-    echo -e "${NC}${BOLD}${RED}"
-    printf "║  %-22s : %-40s║\n" "🔑 Master Password" "$OE_SUPERADMIN"
-    echo -e "${NC}${GREEN}"
-    printf "║  %-22s : %-40s║\n" "Password Backup"   "$SECRETS_FILE"
-    echo "╚══════════════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
+    box_row "queue_job"      "$_qj_final"
+    box_row "Install Time"   "$((DURATION / 60)) min $((DURATION % 60)) sec"
+    box_mid
+    box_row "Master Password" "$OE_SUPERADMIN" "${BOLD}${RED}"
+    box_row "Password Backup" "$SECRETS_FILE"
+    box_bottom
+    echo ""
 
     # ── Security Warning ────────────────────────────────────────────────────
-    echo -e "${YELLOW}"
-    echo "  ╔─────────────────────────────────────────────────────────────╗"
-    echo "  │  🔒  SECURITY REMINDER — ACTION REQUIRED                    │"
-    echo "  ├─────────────────────────────────────────────────────────────┤"
-    echo "  │                                                             │"
-    echo "  │  ⚠  The master password is displayed above in plain text.  │"
-    echo "  │                                                             │"
-    echo "  │  Before leaving this terminal, please:                     │"
-    echo "  │                                                             │"
-    echo "  │    1. Note or copy the master password somewhere safe.     │"
-    echo "  │    2. Clear the terminal history:                          │"
-    echo "  │         history -c && history -w                           │"
-    echo "  │    3. Or scroll the terminal to push logs off-screen.      │"
-    echo "  │                                                             │"
-    echo "  │  The password is also saved in (root-only):               │"
-    echo "  │    $SECRETS_FILE"
-    printf "  │  %-61s│\n" ""
-    echo "  ╚─────────────────────────────────────────────────────────────╝"
-    echo -e "${NC}"
+    BOX_C="$YELLOW"
+    box_top
+    box_title "SECURITY REMINDER - ACTION REQUIRED" "🔒"
+    box_mid
+    box_line ""
+    box_line "The master password is displayed above in plain text."
+    box_line "Before leaving this terminal:"
+    box_line ""
+    box_line "  1. Copy the master password somewhere safe."
+    box_line "  2. Clear the terminal history:  history -c && history -w"
+    box_line "  3. If this output was saved to a file (e.g. | tee),"
+    box_line "     delete that file - it contains the password."
+    box_line ""
+    box_line "The password is also saved in (root-only): $SECRETS_FILE"
+    box_line ""
+    box_bottom
+    echo ""
 
     # ── Quick Commands ───────────────────────────────────────────────────────
     echo -e "${CYAN}  Quick commands:${NC}"
-    echo "    Status  : sudo systemctl status ${OE_USER}-server"
-    echo "    Restart : sudo systemctl restart ${OE_USER}-server"
-    echo "    Logs    : sudo journalctl -u ${OE_USER}-server -f"
-    echo "    Config  : sudo nano /etc/${OE_USER}-server.conf"
+    if $MANAGE_TOOL_INSTALLED; then
+        echo "    Manage    : sudo odoo-manage            (menu: health, databases, backups, security)"
+        echo "    First DB  : sudo odoo-manage create-db --instance ${OE_USER} --db <name>"
+        echo "    Backup    : sudo odoo-manage backup --instance ${OE_USER} --all"
+    else
+        # Prefork binds the HTTP port, so the service is stopped while the
+        # database is initialised (--no-http) and started again afterwards.
+        local _mods="base"; [[ "$INSTALL_QUEUE_JOB" == "True" ]] && _mods="base,queue_job"
+        echo "    First DB  : sudo systemctl stop ${OE_USER}-server && \\"
+        echo "                sudo -u ${OE_USER} /${OE_USER}/venv/bin/python /${OE_USER}/${OE_USER}-server/odoo-bin \\"
+        echo "                  -c /etc/${OE_USER}-server.conf -d <name> -i ${_mods} --stop-after-init --workers 0 --no-http && \\"
+        echo "                sudo systemctl start ${OE_USER}-server      (then change the admin/admin password)"
+    fi
+    echo "    Status    : sudo systemctl status ${OE_USER}-server"
+    echo "    Restart   : sudo systemctl restart ${OE_USER}-server"
+    echo "    Logs      : sudo tail -f /var/log/${OE_USER}/${OE_USER}-server.log"
+    echo "    Config    : sudo nano /etc/${OE_USER}-server.conf"
     echo ""
 }
 
@@ -1507,11 +2004,25 @@ main() {
         [[ -z "$OE_VERSION" ]] && print_error "--version is required in non-interactive mode."
         [[ -z "$OE_PORT" ]]    && OE_PORT="8069"
         validate_instance_name "$OE_USER" || print_error "Invalid instance name: $OE_USER"
+        is_reserved_name "$OE_USER" && print_error "'$OE_USER' is a system directory name (/$OE_USER) and cannot be used as an instance name."
         validate_port_range "$OE_PORT"    || print_error "Invalid port: $OE_PORT"
+        if is_partial_install "$OE_USER" && ! is_odoo_instance "$OE_USER"; then
+            print_error "A previous installation of '$OE_USER' did not finish. Clean it up first: sudo ./delete_odoo.sh --instance $OE_USER"
+        fi
+        home_path_conflict "$OE_USER" && print_error "/$OE_USER already exists and is not an Odoo instance — choose another --instance name."
+        # Never silently overwrite an existing instance (config + master password)
+        # in unattended mode — deletion must be an explicit, separate action.
+        if check_instance_exists "$OE_USER"; then
+            print_error "Instance/user '$OE_USER' already exists. Remove it first (sudo ./delete_odoo.sh --instance $OE_USER) or choose another name."
+        fi
+        check_port_in_use "$OE_PORT" && print_error "Port $OE_PORT is already in use. Choose another --port."
         case "$OE_VERSION" in
-            17.0|18.0|19.0) ;;
-            *) print_error "Invalid version: '$OE_VERSION'. Supported: 17.0 | 18.0 | 19.0" ;;
+            17.0|18.0|19.0|20.0) ;;
+            *) print_error "Invalid version: '$OE_VERSION'. Supported: ${SUPPORTED_VERSIONS// / | }" ;;
         esac
+        check_odoo_python_compat "$OE_VERSION" \
+            || print_error "Odoo $OE_VERSION requires Python $(odoo_min_python "$OE_VERSION")+ (server has $(get_python_version)). Use Ubuntu 24.04+ or an older Odoo version."
+        warn_if_python_too_new
         if [[ "$SSL_CHOICE" =~ ^(y|yes)$ ]] && ! [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
             print_error "--ssl requires --nginx. SSL works only through Nginx reverse proxy."
         fi
@@ -1522,12 +2033,20 @@ main() {
             NGINX_DOMAIN="$SERVER_IP"
             print_warn "No --domain specified. Using server IP: $SERVER_IP"
         fi
-        LONGPOLLING_PORT=$((OE_PORT + 3))
-        if check_port_in_use "$LONGPOLLING_PORT"; then
-            print_warn "Longpolling port $LONGPOLLING_PORT is already in use. Live features may not work."
+        if [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
+            validate_domain "$NGINX_DOMAIN" || print_error "Invalid --domain: '$NGINX_DOMAIN'"
+            if [[ "$SSL_CHOICE" =~ ^(y|yes)$ ]] && is_ip_address "$NGINX_DOMAIN"; then
+                print_error "--ssl needs a real domain name — Let's Encrypt cannot issue certificates for an IP address."
+            fi
+        fi
+        GEVENT_PORT=$((OE_PORT + 3))
+        if check_port_in_use "$GEVENT_PORT"; then
+            print_warn "Gevent/WebSocket port $GEVENT_PORT is already in use. Live features may not work."
         fi
     fi
 
+    resolve_cloudflare_lock
+    resolve_workers
     validate_configuration
     execute_installation
 }

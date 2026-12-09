@@ -1,0 +1,198 @@
+# Changelog
+
+## 3.1.0 — 2026-12-09
+
+### Added
+- **Odoo 20.0** support (Community). Supported versions: 17.0, 18.0, 19.0, 20.0.
+- Odoo ↔ Python compatibility check (from each branch's `release.py`):
+  17/18/19 need Python 3.10+, 20 needs Python 3.12+ (Ubuntu 24.04+).
+  Interactive mode re-prompts; non-interactive mode stops with a clear error.
+  Warning on Python 3.14+ (possible source builds).
+- `--no-cloudflare` / `--cloudflare` flags. Cloudflare-only firewall lock is now
+  applied **only when a real domain is used**; raw-IP installs open 80/443 normally.
+  Interactive mode asks whether the domain is proxied through Cloudflare.
+- Warning before opening 80/443 when another instance already locked them to Cloudflare.
+- Cloudflare lock is now applied **after** the Let's Encrypt certificate, so the
+  certificate is issued whether the orange cloud is ON or temporarily OFF during
+  setup. Proxy OFF at install is no longer treated as an error: the script prints a
+  reminder to turn the orange cloud ON after installation. Renewals run with the
+  proxy ON (from Cloudflare IPs), which the lock allows.
+- `--no-wkhtmltopdf` flag.
+- Domain validation (hostname or IP) before it reaches the Nginx config.
+- **Odoo workers (prefork mode)** — `--workers auto|0|N`. `auto` (default) sizes
+  workers from CPU (2×CPU+1) and RAM (~350 MB per worker after 1 GB reserved), shared
+  with the other Odoo instances on the server; falls back to 0 (threaded) on small
+  servers and always without Nginx. Prefork also sets `max_cron_threads = 1`,
+  `limit_time_cpu = 600`, `limit_time_real = 1200` (Odoo's 60/120 s defaults kill
+  large PDF reports and imports). Shown in the summary and the manifest.
+- Manifest fields: `workers`, `gevent_port`, `cloudflare_lock`, `wkhtmltopdf`, `script_version`.
+- **`odoo_manage.sh` — instance manager** (installed as `sudo odoo-manage`). Running it
+  without arguments opens a numbered menu, and the same actions are available as
+  commands for cron. Phase 1 covers:
+  - **Status and health.** Service, port, HTTP response, RAM and disk, databases and
+    filestore, SSL expiry, age of the last backup, recent log errors.
+  - **Service control.** Start, stop and restart, plus the live log.
+  - **Databases.** List them, or create one with `queue_job` added automatically. The
+    service is stopped while a database is created. Demo data is skipped, and the
+    `admin/admin` password is replaced with a random one, saved in
+    `/root/odoo-secrets.txt`.
+  - **Backup.** One `pg_dump -Fc` per database plus its filestore, with sha256
+    checksums, a free-space check and rotation (`--keep`). Backups are stored under
+    `/root/odoo-backups/<instance>/<db>/<timestamp>/`.
+  - **Restore.**
+    - Restores under a new name or over an existing database. Overwriting requires
+      typing the name, and a safety backup is offered first.
+    - Refuses a backup from a different Odoo major version.
+    - A copy under a new name gets a new `database.uuid`.
+    - Optional `neutralize` for test copies.
+  - **Automatic backups.** A daily or weekly systemd timer per instance.
+  - **Security.** A security report, `list_db` on/off, `dbfilter`, a new master
+    password, and Cloudflare refresh. The refresh adds newly published Cloudflare
+    ranges to the 80/443 lock; stale ranges are removed only on request.
+  - **Delete.** Delegates to `delete_odoo.sh`, and also removes the instance's backup
+    schedule.
+- `install_odoo.sh` installs the manager and lists `odoo-manage` commands, including
+  first-database creation, under "Quick commands".
+
+### Fixed
+- **Critical — dangerous instance names.** The instance home is `/<name>`. A name such
+  as `var`, `opt`, `home` or `srv` passed validation:
+  - the installer then ran `chown -R` on that system directory (breaking PostgreSQL
+    and the whole server);
+  - `delete_odoo.sh` would later have run `rm -rf` on it.
+
+  System directory names, and any name whose `/<name>` already exists, are now refused
+  by all three scripts.
+- **Failed installations can be cleaned up.** An installation that stopped halfway
+  left a user and a role, but no config. It could be neither reinstalled ("user
+  exists") nor deleted ("not an instance"). The installer now marks unfinished
+  installations, so:
+  - `delete_odoo.sh` cleans them up;
+  - the interactive installer offers to clean up and install again;
+  - a failed run prints the cleanup command.
+- **Real visitor IP behind Cloudflare.** Nginx and Odoo saw Cloudflare's IP for every
+  request, so the logs were useless. Odoo's per-IP login protection could also lock
+  out real users who shared a Cloudflare edge with an attacker.
+  - `/etc/nginx/conf.d/cloudflare_realip.conf` now takes the IP from `CF-Connecting-IP`,
+    trusted only from Cloudflare's ranges.
+  - `odoo-manage cf-refresh` keeps the list current and adds it to existing servers.
+  - The security report checks it.
+- **`odoo-manage restore --overwrite` no longer drops the database first.** The backup
+  is restored into a temporary database and verified, and only then swapped in. A
+  failed restore leaves the current database untouched.
+  - The filestore is replaced the same way.
+  - It is extracted on the same disk, no longer in `/tmp`.
+- **Restore verification.** Any `pg_restore` error other than the harmless extension
+  comment now fails the restore. Previously, a partial restore could pass as long as
+  the `base` module row existed.
+- **Prefork memory and connection limits.**
+  - Odoo's default memory limits (2 GB soft / 2.5 GB hard **per worker**) did not
+    match the worker sizing, and could exhaust the RAM.
+  - `db_maxconn` 64 × every process far exceeded PostgreSQL's
+    `max_connections = 100`.
+  - Now `limit_memory_soft = 600 MB`, `limit_memory_hard = 1.6 GB` (Odoo's
+    documented values) and `db_maxconn = 16`.
+- `delete_odoo.sh` no longer clears the screen when called by the installer or
+  `odoo-manage`.
+- **wkhtmltopdf package is verified.** Its sha256 is pinned (the 0.12.6.1-3 release is
+  final). A replaced or corrupted download is not installed as root.
+- **No predictable paths in `/tmp`.** The installer now keeps its temporary files
+  (requirements, the wkhtmltopdf package, the queue_job clone) in a private,
+  randomly named directory, removed on exit, also when the installation fails.
+- The installer now waits until Odoo really accepts connections before reporting
+  success. "Service active" only meant the process had started; on the first start
+  Odoo still compiles its source tree for several seconds.
+- `odoo-manage dbfilter`: values with a backslash (for example `^shop\.example$`, which
+  the menu creates for database names with a dot) were written without it.
+- `longpolling_port` → `gevent_port` (the alias was removed in Odoo 18, so every
+  instance silently fell back to port 8072).
+- `http_interface` is now always written: `127.0.0.1` behind Nginx, `0.0.0.0` without
+  (Odoo 20 defaults to `127.0.0.1`, which made non-Nginx installs unreachable).
+- queue_job `server_wide_modules` kept the version defaults; on 19/20 it now includes
+  `rpc` (previously the external XML-RPC/JSON-RPC API was disabled).
+- Python 3.10 pip fixes (gevent/greenlet/cbor2) now target only the exact Python 3.10
+  pinned lines and keep environment markers — official pins on Python 3.12+ are untouched.
+  Also applies to Odoo 19 on Ubuntu 22.04 (was missing before).
+- wkhtmltopdf: the "built-in PDF renderer" claim was wrong — wkhtmltopdf is the only PDF
+  engine in Odoo 17–20. Now installed by default, also on Ubuntu 24.04 (jammy build via
+  `apt-get install ./pkg.deb`, gdebi no longer needed). Skipped if already installed.
+- Non-interactive mode no longer overwrites an existing instance (config + master
+  password) and fails if the HTTP port is in use.
+- Unknown CLI options and options missing their value now fail with a clear message
+  instead of being silently ignored.
+- `--ssl` with an IP address is rejected (Let's Encrypt cannot issue for IPs).
+- UFW no longer risks an SSH lockout: the real SSH port(s) are detected
+  (`sshd -T`, `ss`, `ssh.socket`) and allowed before the firewall is enabled or changed
+  (previously only port 22 was allowed).
+- Dry-run no longer prints a fake "Installation Complete" box with an empty master
+  password — it ends with a "DRY RUN COMPLETE" notice.
+- Master password row no longer breaks the summary box; reminder now says to delete
+  any saved copy of the output (e.g. `| tee` log files).
+- `apt` → `apt-get` in all scripted calls (no more "unstable CLI" warnings).
+- Extra pip packages (qifparse, python-escpos) installed after Odoo's requirements, so
+  Odoo's pinned Pillow/qrcode are not installed-then-downgraded.
+- **Databases are found by owner, not by name.** Odoo databases get any name from the
+  web UI; previously only a database named after the instance was backed up/dropped, so
+  real databases were silently skipped and the PostgreSQL role was left behind.
+  `delete_odoo.sh` now backs up (`pg_dump -Fc`, one `db_<name>.dump` per database) and
+  drops every database owned by the instance role, then drops the role.
+- `delete_odoo.sh` aborts the deletion if the requested backup failed.
+- Backup directory permissions: 700 for the directory, 600 for files (was `chmod -R 600`).
+- UFW: no more "Could not delete non-existent rule" noise / false "rule removed" report.
+- `delete_odoo.sh`: new `--keep-db` (keeps role, databases and moves the filestore aside;
+  `install_odoo.sh` restores it on reinstall). Unknown options now fail.
+- Reinstall flow in `install_odoo.sh` now calls `delete_odoo.sh` instead of a duplicated
+  (and buggy) copy of the deletion logic.
+- **Nginx version was exposed**: Ubuntu's `nginx.conf` contains `# server_tokens off;`
+  (commented) and the grep matched the comment, so the directive was never enabled.
+  Now uncommented/added correctly. The `Server` header is removed with the
+  headers-more module when available, and blocked paths / 50x errors return
+  plain-text bodies without the Nginx signature.
+- `delete_odoo.sh`: "integer expression expected" when removing the last instance
+  (`grep -c … || echo 0` printed `0` twice).
+- `delete_odoo.sh`: `/root/odoo-backups` itself is now `700` as well.
+- Nginx: `/websocket` goes to the gevent port in prefork mode (the main port cannot
+  serve it there) and to the main port in threaded mode. The obsolete `/longpolling`
+  location was removed (replaced by `/websocket` since Odoo 16). The HTTP-only server
+  block now proxies `/websocket` too (live features failed on Nginx installs without SSL).
+- `delete_odoo.sh` reads `gevent_port` (falls back to `longpolling_port` for old installs).
+- Hardening checklist suggested `dbfilter = ^<instance>$`. Databases can have any name,
+  so following it literally hid the real database. It now says `^<database_name>$`.
+- Nginx: `X-Frame-Options` and `X-Content-Type-Options` were sent twice (once by Odoo,
+  once by Nginx). Odoo's copy is now hidden so each header appears once.
+- `ufw deny <port>` no longer prints stray "Rule added" lines during install.
+- "Quick commands": the log command now points to the Odoo log file. The old
+  `journalctl` command showed almost nothing, because Odoo logs to the file.
+
+### Changed
+- **Security transparency:**
+  - `docs/security.md` now lists every server-wide change, every external download and
+    how it is verified, what the toolkit never does, and what it does not protect
+    against.
+  - New `SECURITY.md` with private vulnerability reporting.
+  - Releases ship a `SHA256SUMS` file, and README explains how to verify a release
+    before running it.
+  - `.gitattributes` keeps the scripts LF on every checkout.
+  - "Professional Edition" removed from the banners.
+- Summary boxes are drawn by shared helpers. Rows, titles and borders now line up
+  (the right border was off by one or two characters), and long values are shortened
+  instead of breaking the frame.
+- New colour theme matching Odoo: purple frames and steps, teal for success, grey
+  labels. The old dark blue was hard to read on dark terminals.
+- Colours are turned off automatically when the output is not a terminal (`| tee`,
+  systemd timers), so saved logs have no escape codes. `NO_COLOR` turns them off
+  everywhere ([no-color.org](https://no-color.org)).
+- Documentation:
+  - README shortened to an overview and a quick start.
+  - Details moved to `docs/`: installation, Cloudflare & SSL, odoo-manage, deleting,
+    security, queue_job & PDF, operations, troubleshooting, reference, ZATCA.
+  - Outdated content was corrected, such as the "built-in PDF renderer", "19.0 beta",
+    the old backup layout and `journalctl` for logs.
+- Node.js 20 (EOL April 2026) → Node.js 22 LTS.
+- Python requirements are read from the cloned source tree instead of a second download.
+- queue_job: installs its Python deps (`requests`, `openupgradelib`).
+- System packages: added `libmagic1` (python-magic, Odoo 19+), `libxml2-dev`,
+  `libffi-dev`, `libssl-dev`; fonts from Odoo's `debian/control` (`fonts-noto-core`
+  for Arabic PDFs, `fonts-inconsolata`, `gsfonts`) installed when available;
+  removed `gdebi`, `lsb-base`, `apt-transport-https`.
+- Removed the "19.0 is a development branch" warning.
