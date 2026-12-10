@@ -28,10 +28,10 @@ does **not** protect against.
    against the release's `SHA256SUMS`:
 
    ```bash
-   git clone --branch v3.1.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+   git clone --branch 3.1.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
    cd InstallOdooScript
    sha256sum -c SHA256SUMS            # every line must say OK
-   git verify-tag v3.1.0              # if the tag is signed (shows "Good signature")
+   git verify-tag 3.1.0               # if the tag is signed (shows "Good signature")
    ```
 
 2. **Read the scripts.** They are plain Bash, with no compiled or obfuscated parts and
