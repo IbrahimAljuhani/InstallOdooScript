@@ -1,0 +1,4 @@
+# Always LF: the scripts must run on Linux, and SHA256SUMS is computed on LF files.
+* text=auto eol=lf
+*.sh text eol=lf
+SHA256SUMS text eol=lf
