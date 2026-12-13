@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Multi-Instance Installation Script
 # Author: Ibrahim Aljuhani
-# Version: 3.1.1
+# Version: 3.2.0
 # Supports: Ubuntu 22.04+
 # Architecture: Configuration-First Pattern (Gather → Validate → Execute)
 # Modes: Interactive | Non-Interactive | Dry-Run
@@ -96,7 +96,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Multi-Instance Installer"
-    box_title "Version 3.1.1"
+    box_title "Version 3.2.0"
     box_bottom
     echo ""
 }
@@ -1874,7 +1874,7 @@ step_generate_manifest() {
   "workers":          $OE_WORKERS,
   "cloudflare_lock":  $CLOUDFLARE_LOCK,
   "wkhtmltopdf":      $( [[ "$INSTALL_WKHTMLTOPDF" == "True" ]] && echo true || echo false ),
-  "script_version":   "3.1.1",
+  "script_version":   "3.2.0",
   "nginx_enabled":    $NGINX_EN,
   "domain":           "$NGINX_DOMAIN",
   "ssl_enabled":      $SSL_EN,

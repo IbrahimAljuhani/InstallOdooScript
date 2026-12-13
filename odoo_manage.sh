@@ -2,13 +2,13 @@
 ################################################################################
 # Odoo Instance Manager
 # Author: Ibrahim Aljuhani
-# Version: 3.1.1
+# Version: 3.2.0
 # Companion of install_odoo.sh / delete_odoo.sh (instances created by them)
 # Modes: interactive numbered menu (no arguments) | direct commands (cron/CI)
 ################################################################################
 set -euo pipefail
 
-TOOL_VERSION="3.1.1"
+TOOL_VERSION="3.2.0"
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Colors & output helpers
@@ -98,9 +98,23 @@ human_size() { numfmt --to=iec --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}
 # a subshell used in "if"/"||" would silently ignore set -e. Never call
 # run_action itself as an if/|| condition; read LAST_RC afterwards instead.
 LAST_RC=0
+# Left-overs of an action that stops half-way (error, Ctrl+C): a temporary
+# database being loaded, temporary directories. Removed when the process exits.
+CLEANUP_DB=""
+CLEANUP_PATHS=()
+cleanup_on_exit() {
+    local p
+    if [[ -n "$CLEANUP_DB" ]]; then
+        psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$CLEANUP_DB") WITH (FORCE)" >/dev/null 2>&1 || true
+        CLEANUP_DB=""
+    fi
+    for p in "${CLEANUP_PATHS[@]}"; do rm -rf "$p"; done
+    return 0
+}
+
 run_action() {
     set +e
-    ( set -e; "$@" )
+    ( set -e; trap cleanup_on_exit EXIT; "$@" )
     LAST_RC=$?
     set -e
     [[ $LAST_RC -eq 0 ]] || print_warn "Action did not complete (exit code $LAST_RC)."
@@ -491,6 +505,7 @@ EOF
 #            info.txt          metadata (Odoo version, checksums)
 # ═════════════════════════════════════════════════════════════════════════════
 info_get() { sed -nE "s/^${2}=//p" "$1/info.txt" 2>/dev/null | head -n 1; }
+LAST_BACKUP_DIR=""                         # set by backup_one_db
 
 # backup_one_db <instance> <db>  → prints the backup directory on success
 backup_one_db() {
@@ -534,6 +549,7 @@ backup_one_db() {
     } > "$dir/info.txt"
     find "$dir" -type f -exec chmod 600 {} +
     print_info "Backup of '$db' → $dir ($(du -sh "$dir" | awk '{print $1}'))"
+    LAST_BACKUP_DIR="$dir"
     log_action "$u" "backup db=$db dir=$dir"
     return 0
 }
@@ -604,10 +620,181 @@ cmd_backups_list() {
     echo ""
 }
 
+# Messages that pg_restore / psql print for harmless reasons when a dump is
+# loaded as the instance role (not a superuser) or comes from a newer pg_dump:
+# extension comments/ownership, the public schema, SET transaction_timeout (17+).
+HARMLESS_LOAD_RE='extension|schema "?public"? already exists|must be owner of schema "?public"?|transaction_timeout|unrecognized configuration parameter'
+
+has_enterprise_addons() {
+    local p ap
+    ap=$(conf_get "$1" addons_path)
+    for p in ${ap//,/ }; do [ -d "$p/web_enterprise" ] && return 0; done
+    return 1
+}
+
+pg_data_dir() { psql_pg "SHOW data_directory" 2>/dev/null || echo /var/lib/postgresql; }
+
+# space_check <path> <bytes needed> <what>  → 0 = enough (or accepted), 1 = cancelled
+space_check() {
+    local avail
+    mkdir -p "$1" 2>/dev/null || true
+    avail=$(df -P -B1 "$1" | awk 'NR == 2 {print $4}')
+    (( avail >= $2 )) && return 0
+    print_warn "Free space on $(df -P "$1" | awk 'NR == 2 {print $6}'): $(human_size "$avail"), needed about $(human_size "$2") ($3)."
+    if $INTERACTIVE; then ask_yes_no "Continue anyway?" n && return 0; fi
+    return 1
+}
+
+# load_database <inst> <target> <overwrite> <neutralize> <yes> <src_db> <kind> <data> <fs_src> <new_uuid> <major>
+#   kind   pgc  : <data> is a pg_dump -Fc file (odoo-manage backup, Odoo .dump)
+#          sql  : <data> is a plain SQL dump (dump.sql of an Odoo .zip)
+#          copy : <data> is a database of the same instance, copied while online
+#   fs_src ""  | filestore .tar.gz (odoo-manage backup) | filestore directory
+#          (moved into place; copied for kind=copy)
+#   major  expected Odoo major version of the data ("" = not checked)
+# Overwrite: the data is loaded into a temporary database and checked first;
+# the current database is replaced only after that succeeds, so a failed load
+# (disk full, bad dump, wrong version) never destroys the original.
+load_database() {
+    local u="$1" target="$2" overwrite="$3" neutralize="$4" yes="$5" src_db="$6"
+    local kind="$7" data="$8" fs_src="$9" new_uuid="${10}" major="${11}"
+    local was_active=false work old_db="" out="" rc=0 errs lv why="" fs_dest tmp src fs_old=""
+
+    if db_exists "$target"; then
+        $overwrite || print_error "Database '$target' already exists (choose another name or overwrite)."
+        [[ "$(db_owner "$target")" == "$u" ]] || print_error "Database '$target' belongs to another instance — refused."
+        if ! $yes; then confirm_typed "$target" "REPLACE database '$target' of '$u'" || return 1; fi
+    else
+        overwrite=false
+    fi
+
+    work="$target"
+    if $overwrite; then
+        if svc_active "$u"; then was_active=true; service_stop "$u"; fi
+        work="${target:0:40}_restore_$$"
+        old_db="${target:0:40}_old_$$"
+        psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$work") WITH (FORCE)" >/dev/null
+    fi
+
+    print_step "Creating database '$work'..."
+    CLEANUP_DB="$work"     # removed again if anything below stops the tool
+    psql_pg "CREATE DATABASE $(pg_ident "$work") OWNER $(pg_ident "$u") ENCODING 'UTF8' LC_COLLATE 'C' TEMPLATE template0" >/dev/null
+
+    # Root opens the files and streams them on stdin — the postgres user never
+    # needs access to /root or /home. Objects are created as the instance role.
+    set +e
+    case "$kind" in
+        pgc)  print_step "Loading data (pg_restore)..."
+              out=$(sudo -u postgres pg_restore --no-owner --no-privileges --role="$u" -d "$work" < "$data" 2>&1); rc=$? ;;
+        sql)  print_step "Loading data (SQL dump — this can take a while)..."
+              out=$({ printf 'SET ROLE %s;\n' "$(pg_ident "$u")"; cat "$data"; } \
+                    | sudo -u postgres psql -X -q -d "$work" 2>&1 >/dev/null); rc=$? ;;
+        copy) print_step "Copying data from '$data' (it stays online)..."
+              out=$(sudo -u postgres pg_dump -Fc "$data" \
+                    | sudo -u postgres pg_restore --no-owner --no-privileges --role="$u" -d "$work" 2>&1); rc=$? ;;
+    esac
+    set -e
+
+    # pg_restore exits 1 even on harmless messages. Any OTHER error is a
+    # failure, Odoo's module registry must be present, and the data must be
+    # from the same Odoo major version as the instance.
+    errs=$(grep -E '^pg_restore: error:|ERROR:' <<< "$out" | grep -viE "$HARMLESS_LOAD_RE" || true)
+    lv=$(sudo -u postgres psql -d "$work" -tAc "SELECT latest_version FROM ir_module_module WHERE name = 'base'" 2>/dev/null || true)
+    if   [[ -n "$errs" ]]; then why="errors while loading the data"
+    elif [[ -z "$lv" ]];   then why="this is not an Odoo database"
+    elif [[ -n "$major" && "${lv%%.*}" != "$major" ]]; then
+        why="the data is Odoo ${lv%%.*}, instance '$u' runs Odoo $major (a migration is required)"
+    fi
+    if [[ -n "$why" ]]; then
+        if [[ -n "$errs" ]]; then echo "$errs" | tail -n 15; fi
+        # WITH (FORCE): a running instance's cron thread connects to every
+        # database of its role within seconds — a plain DROP then fails.
+        local cleanup="incomplete database '$work' removed again"
+        psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$work") WITH (FORCE)" >/dev/null 2>&1 \
+            || cleanup="could NOT remove the incomplete database '$work' — drop it manually"
+        if $overwrite; then cleanup="$cleanup; '$target' was NOT changed"; fi
+        if $was_active; then systemctl start "${u}-server" || true; fi
+        print_error "Failed: $why — $cleanup."
+    fi
+    (( rc == 0 )) || print_warn "Only harmless messages while loading (data verified OK)."
+    CLEANUP_DB=""          # verified: from here on the copy is kept
+
+    if $overwrite; then
+        print_step "Replacing '$target' with the verified copy..."
+        sudo -u postgres psql -d postgres -qtAc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ($(pg_lit "$target"), $(pg_lit "$work"))" >/dev/null || true
+        psql_pg "ALTER DATABASE $(pg_ident "$target") RENAME TO $(pg_ident "$old_db")" >/dev/null \
+            || { $was_active && systemctl start "${u}-server" || true
+                 print_error "Could not rename the current '$target' — it is unchanged; the new copy is in '$work'."; }
+        if ! psql_pg "ALTER DATABASE $(pg_ident "$work") RENAME TO $(pg_ident "$target")" >/dev/null; then
+            psql_pg "ALTER DATABASE $(pg_ident "$old_db") RENAME TO $(pg_ident "$target")" >/dev/null || true
+            $was_active && systemctl start "${u}-server" || true
+            print_error "Could not activate the new copy — '$target' put back unchanged; the copy is in '$work'."
+        fi
+    fi
+
+    # Filestore: prepared next to the destination (same disk — the final move
+    # is an instant rename). An existing filestore is kept aside until then.
+    fs_dest="$(filestore_root "$u")/$target"
+    if [[ -n "$fs_src" ]]; then
+        print_step "Restoring filestore..."
+        mkdir -p "$(filestore_root "$u")"
+        tmp=$(mktemp -d "$(filestore_root "$u")/.restore_XXXXXX")
+        # The database is already in place here: a filestore failure (disk full)
+        # is reported, never left half done — the current filestore stays.
+        src=""
+        if [[ -f "$fs_src" ]]; then
+            if tar -xzf "$fs_src" -C "$tmp"; then
+                if [ -d "$tmp/$src_db" ]; then src="$tmp/$src_db"
+                else src=$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1); fi
+            fi
+        elif [[ "$kind" == copy ]]; then
+            if cp -a "$fs_src" "$tmp/fs"; then src="$tmp/fs"; fi
+        else
+            if mv "$fs_src" "$tmp/fs"; then src="$tmp/fs"; fi
+        fi
+        if [[ -n "$src" && -d "$src" ]]; then
+            if [ -e "$fs_dest" ]; then fs_old="$(filestore_root "$u")/.old_${target}_$$"; mv "$fs_dest" "$fs_old"; fi
+            mv "$src" "$fs_dest"
+            rm -rf "$tmp"
+            [[ -z "$fs_old" ]] || rm -rf "$fs_old"
+            chown -R "$u:$u" "/$u/.local"
+            print_info "Filestore restored → $fs_dest"
+        else
+            rm -rf "$tmp"
+            print_warn "Filestore could NOT be restored (disk full?) — attachments of '$target' may be missing; source: $fs_src"
+        fi
+    fi
+
+    if [[ -n "$old_db" ]]; then
+        psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$old_db") WITH (FORCE)" >/dev/null 2>&1 \
+            || print_warn "Previous version kept as database '$old_db' — drop it manually when no longer needed."
+    fi
+
+    # A copy must not share the original's identity (database.uuid is used by
+    # Odoo services, IAP and the Enterprise subscription).
+    if $new_uuid; then
+        sudo -u postgres psql -d "$target" -qtAc \
+            "UPDATE ir_config_parameter SET value = gen_random_uuid()::text WHERE key IN ('database.uuid', 'database.secret')" >/dev/null
+        print_info "New database.uuid generated (a copy, not the same identity as '$src_db')."
+    fi
+    if $neutralize; then
+        print_step "Neutralizing (outgoing mail, crons, payment providers disabled)..."
+        odoo_bin "$u" neutralize -c "$(conf_file "$u")" -d "$target" --log-level=warn \
+            && print_info "Database neutralized (safe test copy)." \
+            || print_warn "Neutralize failed — disable outgoing mail servers manually before use."
+    fi
+    if [[ "$(sudo -u postgres psql -d "$target" -tAc "SELECT 1 FROM ir_module_module WHERE name = 'web_enterprise' AND state = 'installed'" 2>/dev/null)" == "1" ]] \
+       && ! has_enterprise_addons "$u"; then
+        print_warn "'$target' uses Odoo Enterprise, but '$u' has no enterprise addons in addons_path — it will not open until they are added."
+    fi
+    if $was_active; then service_start "$u"; fi
+    return 0
+}
+
 # cmd_restore <instance> <backup_dir> <target_db> <overwrite:true|false> <neutralize:true|false> <assume_yes>
 cmd_restore() {
     local u="$1" bdir="$2" target="$3" overwrite="$4" neutralize="$5" yes="${6:-false}"
-    local src_db src_ver ver was_active=false sum fs_dest tmp out rc
+    local src_db src_ver ver sum fs="" new_uuid=false
     require_instance "$u"
     bdir="${bdir%/}"
     [ -f "$bdir/dump.pgc" ] && [ -f "$bdir/info.txt" ] || print_error "Not a backup created by odoo-manage: $bdir"
@@ -623,112 +810,275 @@ cmd_restore() {
     if [ -f "$bdir/filestore.tar.gz" ]; then
         sum=$(sha256sum "$bdir/filestore.tar.gz" | awk '{print $1}')
         [[ "$sum" == "$(info_get "$bdir" filestore_sha256)" ]] || print_error "filestore.tar.gz checksum mismatch — backup is corrupted."
+        fs="$bdir/filestore.tar.gz"
     fi
     print_info "Backup verified (Odoo $src_ver, database '$src_db')."
 
-    if db_exists "$target"; then
-        $overwrite || print_error "Database '$target' already exists (choose another name or overwrite)."
-        [[ "$(db_owner "$target")" == "$u" ]] || print_error "Database '$target' belongs to another instance — refused."
-        if ! $yes; then confirm_typed "$target" "REPLACE database '$target' of '$u' with the backup" || return 1; fi
-    else
-        overwrite=false
-    fi
-
+    [[ "$target" != "$src_db" ]] && new_uuid=true
     print_section "Restore '$src_db' → '$target' on $u"
-    # Overwrite: the backup is restored into a temporary database first and
-    # verified; the current database is replaced only after that succeeds, so
-    # a failed restore (disk full, bad dump) never destroys the original.
-    local work="$target" old_db="" errs
-    if $overwrite; then
-        if svc_active "$u"; then was_active=true; service_stop "$u"; fi
-        work="${target:0:40}_restore_$$"
-        old_db="${target:0:40}_old_$$"
-        psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$work") WITH (FORCE)" >/dev/null
-    fi
-
-    print_step "Creating database '$work'..."
-    psql_pg "CREATE DATABASE $(pg_ident "$work") OWNER $(pg_ident "$u") ENCODING 'UTF8' LC_COLLATE 'C' TEMPLATE template0" >/dev/null
-
-    print_step "Restoring data (pg_restore)..."
-    # Backups are root-only (700/600): root opens the file and streams it on
-    # stdin — the postgres user must not need read access to /root.
-    set +e
-    out=$(sudo -u postgres pg_restore --no-owner --no-privileges --role="$u" -d "$work" < "$bdir/dump.pgc" 2>&1)
-    rc=$?
-    set -e
-    # pg_restore exits 1 even on harmless errors (COMMENT ON EXTENSION needs the
-    # extension owner). Any OTHER error — disk full, corrupt data — is a failure,
-    # and Odoo's own registry table must be present.
-    errs=$(grep -E '^pg_restore: error:' <<< "$out" | grep -viE 'extension' || true)
-    if [[ -n "$errs" ]] || \
-       [[ -z "$(sudo -u postgres psql -d "$work" -tAc "SELECT latest_version FROM ir_module_module WHERE name = 'base'" 2>/dev/null)" ]]; then
-        echo "$out" | grep -E 'error|ERROR' | tail -n 15
-        # WITH (FORCE): a running instance's cron thread connects to every
-        # database of its role within seconds — a plain DROP then fails with
-        # "being accessed by other users" and leaves an empty database behind.
-        local cleanup="incomplete database '$work' removed again"
-        psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$work") WITH (FORCE)" >/dev/null 2>&1 \
-            || cleanup="could NOT remove the incomplete database '$work' — drop it manually"
-        $overwrite && cleanup="$cleanup; '$target' was NOT changed"
-        $was_active && systemctl start "${u}-server" || true
-        print_error "Restore failed — $cleanup."
-    fi
-    (( rc == 0 )) || print_warn "pg_restore reported only harmless messages (data verified OK)."
-
-    if $overwrite; then
-        print_step "Replacing '$target' with the verified copy..."
-        sudo -u postgres psql -d postgres -qtAc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ($(pg_lit "$target"), $(pg_lit "$work"))" >/dev/null || true
-        psql_pg "ALTER DATABASE $(pg_ident "$target") RENAME TO $(pg_ident "$old_db")" >/dev/null \
-            || { $was_active && systemctl start "${u}-server" || true
-                 print_error "Could not rename the current '$target' — it is unchanged; the restored copy is in '$work'."; }
-        if ! psql_pg "ALTER DATABASE $(pg_ident "$work") RENAME TO $(pg_ident "$target")" >/dev/null; then
-            psql_pg "ALTER DATABASE $(pg_ident "$old_db") RENAME TO $(pg_ident "$target")" >/dev/null || true
-            $was_active && systemctl start "${u}-server" || true
-            print_error "Could not activate the restored copy — '$target' put back unchanged; the copy is in '$work'."
-        fi
-    fi
-
-    # Filestore: extracted next to the destination (same disk — no /tmp space
-    # needed, and the final move is an instant rename). An existing filestore
-    # is kept aside until the new one is in place.
-    fs_dest="$(filestore_root "$u")/$target"
-    local fs_old=""
-    if [ -f "$bdir/filestore.tar.gz" ]; then
-        print_step "Restoring filestore..."
-        mkdir -p "$(filestore_root "$u")"
-        tmp=$(mktemp -d "$(filestore_root "$u")/.restore_XXXXXX")
-        tar -xzf "$bdir/filestore.tar.gz" -C "$tmp"
-        if [ -e "$fs_dest" ]; then fs_old="$(filestore_root "$u")/.old_${target}_$$"; mv "$fs_dest" "$fs_old"; fi
-        if [ -d "$tmp/$src_db" ]; then mv "$tmp/$src_db" "$fs_dest"
-        else mv "$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)" "$fs_dest"; fi
-        rm -rf "$tmp"
-        [[ -z "$fs_old" ]] || rm -rf "$fs_old"
-        chown -R "$u:$u" "/$u/.local"
-        print_info "Filestore restored → $fs_dest"
-    fi
-
-    if [[ -n "$old_db" ]]; then
-        psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$old_db") WITH (FORCE)" >/dev/null 2>&1 \
-            || print_warn "Previous version kept as database '$old_db' — drop it manually when no longer needed."
-    fi
-
-    # A copy under a new name must not share the original's identity
-    # (database.uuid is used by Odoo services / IAP / mail gateways).
-    if [[ "$target" != "$src_db" ]]; then
-        sudo -u postgres psql -d "$target" -qtAc \
-            "UPDATE ir_config_parameter SET value = gen_random_uuid()::text WHERE key IN ('database.uuid', 'database.secret')" >/dev/null
-        print_info "New database.uuid generated (copy of '$src_db')."
-    fi
-    if $neutralize; then
-        print_step "Neutralizing (outgoing mail, crons, payment providers disabled)..."
-        odoo_bin "$u" neutralize -c "$(conf_file "$u")" -d "$target" --log-level=warn \
-            && print_info "Database neutralized (safe test copy)." \
-            || print_warn "Neutralize failed — disable outgoing mail servers manually before use."
-    fi
-
-    $was_active && service_start "$u"
+    load_database "$u" "$target" "$overwrite" "$neutralize" "$yes" "$src_db" pgc "$bdir/dump.pgc" "$fs" "$new_uuid" "${ver%%.*}"
     log_action "$u" "restore from=$bdir to=$target overwrite=$overwrite neutralize=$neutralize"
     print_info "Restore complete: database '$target' on instance '$u'."
+}
+
+# ─── Odoo backup files (.zip from the database manager / Odoo.sh, .dump) ─────
+# Odoo's .zip: dump.sql (plain pg_dump --no-owner), filestore/…, manifest.json.
+# python3 (always present on Ubuntu) reads and writes it — no zip/unzip needed.
+
+# cmd_import <instance> <file> <target|""> <overwrite> <neutralize> <assume_yes>
+cmd_import() {
+    local u="$1" file="$2" target="$3" overwrite="$4" neutralize="$5" yes="${6:-false}"
+    local ver major kind info total=0 src_db="" dmajor="" ent=0 tmp data fs="" fsize
+    require_instance "$u"
+    [ -f "$file" ] || print_error "File not found: $file"
+    file=$(readlink -f "$file")
+    ver=$(inst_version "$u"); major=${ver%%.*}
+
+    case "$(head -c 5 "$file" | tr -d '\0')" in
+        PK*)   kind=zip ;;
+        PGDMP) kind=pgc ;;
+        *)     print_error "Unsupported file — use an Odoo backup .zip (with filestore) or a pg_dump custom-format .dump file." ;;
+    esac
+
+    if [[ "$kind" == zip ]]; then
+        print_step "Reading $(basename "$file")..."
+        info=$(python3 - "$file" <<'PY'
+import json, sys, zipfile
+try:
+    z = zipfile.ZipFile(sys.argv[1])
+except zipfile.BadZipFile:
+    sys.exit("not a valid .zip file")
+names = set(z.namelist())
+if "dump.sql" not in names:
+    sys.exit("dump.sql missing - not an Odoo backup .zip (download it with 'zip (includes filestore)')")
+m = {}
+if "manifest.json" in names:
+    try:
+        m = json.loads(z.read("manifest.json"))
+    except Exception:
+        m = {}
+mods = m.get("modules") or {}
+print("total=%d" % sum(i.file_size for i in z.infolist()))
+print("db_name=%s" % (m.get("db_name") or ""))
+print("major=%s" % str(m.get("major_version") or m.get("version") or "").split(".")[0])
+print("enterprise=%d" % (1 if "web_enterprise" in mods else 0))
+PY
+) || print_error "Cannot use $file."
+        total=$(sed -n 's/^total=//p' <<< "$info"); src_db=$(sed -n 's/^db_name=//p' <<< "$info")
+        dmajor=$(sed -n 's/^major=//p' <<< "$info"); ent=$(sed -n 's/^enterprise=//p' <<< "$info")
+        if [[ -n "$dmajor" && "$dmajor" != "$major" ]]; then
+            print_error "The backup is Odoo $dmajor, instance '$u' runs Odoo $ver — import refused (a migration is required)."
+        fi
+    else
+        total=$(stat -c %s "$file")
+        print_warn "A .dump file has no filestore (attachments, images) — only the database is imported."
+    fi
+
+    # Database name: --db, else the name inside the backup, else the file name.
+    if [[ -z "$target" ]]; then
+        target="${src_db:-$(basename "${file%.*}")}"
+        target=$(printf '%s' "$target" | tr -c 'A-Za-z0-9_.-' '_')
+        [[ "$target" =~ ^[A-Za-z0-9] ]] || target="db_$target"
+        target=${target:0:63}
+    fi
+    valid_db_name "$target" || print_error "Invalid database name '$target' — choose one with --db."
+    if db_exists "$target" && ! $overwrite; then
+        print_error "Database '$target' already exists — choose another name with --db, or replace it with --overwrite."
+    fi
+    if [[ "$ent" == 1 ]] && ! has_enterprise_addons "$u"; then
+        print_warn "This backup uses Odoo Enterprise, but '$u' has no enterprise addons — it will not open until they are added."
+        if $INTERACTIVE; then ask_yes_no "Import anyway?" n || return 1; fi
+    fi
+
+    space_check "$(pg_data_dir)" "$(( total * 2 ))" "database" || return 1
+    print_section "Import $(basename "$file") → '$target' on $u"
+
+    if [[ "$kind" == zip ]]; then
+        space_check "$BACKUP_ROOT" "$total" "unpacking the .zip" || return 1
+        mkdir -p "$BACKUP_ROOT"; chmod 700 "$BACKUP_ROOT"
+        tmp=$(mktemp -d "$BACKUP_ROOT/.import_XXXXXX")
+        CLEANUP_PATHS+=("$tmp")
+        print_step "Unpacking ($(human_size "$total"))..."
+        python3 - "$file" "$tmp" <<'PY' || print_error "Could not unpack $file."
+import os, sys, zipfile
+src, dest = sys.argv[1], os.path.realpath(sys.argv[2])
+with zipfile.ZipFile(src) as z:
+    for m in z.infolist():
+        n = m.filename
+        if not (n in ("dump.sql", "manifest.json") or n.startswith("filestore/")):
+            continue
+        t = os.path.realpath(os.path.join(dest, n))
+        if t != dest and not t.startswith(dest + os.sep):
+            sys.exit("unsafe path in archive: " + n)
+        z.extract(m, dest)
+PY
+        data="$tmp/dump.sql"
+        if [ -d "$tmp/filestore" ] && [ -n "$(ls -A "$tmp/filestore")" ]; then fs="$tmp/filestore"; fi
+        fsize=$( [[ -n "$fs" ]] && du -sh "$fs" | awk '{print $1}' || echo none)
+        print_info "Archive OK — dump.sql $(du -sh "$data" | awk '{print $1}'), filestore $fsize."
+        load_database "$u" "$target" "$overwrite" "$neutralize" "$yes" "${src_db:-$target}" sql "$data" "$fs" "$neutralize" "$major"
+        rm -rf "$tmp"
+    else
+        load_database "$u" "$target" "$overwrite" "$neutralize" "$yes" "$target" pgc "$file" "" "$neutralize" "$major"
+    fi
+
+    log_action "$u" "import file=$file to=$target overwrite=$overwrite neutralize=$neutralize"
+    print_info "Import complete: database '$target' on instance '$u'."
+    echo "    Log in with the users and passwords of the original database."
+    if ! $neutralize; then
+        echo -e "  ${YELLOW}Not neutralized: it sends e-mails and runs scheduled actions like the original.${NC}"
+        echo "  For a test copy, import again with --neutralize."
+    fi
+}
+
+# cmd_export <instance> <db>  → Odoo .zip (restorable by any Odoo database manager)
+cmd_export() {
+    local u="$1" db="$2" ts dest owner="" home out tmp fs dsize fsize=0 ver pgv
+    require_instance "$u"
+    [[ -n "$db" && "$(db_owner "$db")" == "$u" ]] || print_error "Database '$db' does not belong to instance '$u'."
+
+    # Into the home of the admin who ran sudo (ready for scp), else under /root.
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]] && home=$(getent passwd "$SUDO_USER" | cut -d: -f6) && [ -d "$home" ]; then
+        dest="$home/odoo-exports"; owner="$SUDO_USER"
+    else
+        dest="$BACKUP_ROOT/$u/exports"
+    fi
+    mkdir -p "$dest"; chmod 700 "$dest"
+    if [[ -n "$owner" ]]; then chown "$owner:" "$dest"; fi
+
+    fs="$(filestore_root "$u")/$db"
+    dsize=$(db_size_bytes "$db")
+    if [ -d "$fs" ]; then fsize=$(du -sb "$fs" | awk '{print $1}'); else fs=""; fi
+    # Uncompressed SQL (about the database size) + the .zip
+    space_check "$dest" "$(( dsize * 2 + fsize ))" "SQL dump + .zip" || return 1
+
+    print_section "Export '$db' of $u (Odoo .zip)"
+    ts=$(date +%Y%m%d_%H%M%S)
+    out="$dest/${db}_${ts}.zip"
+    tmp=$(mktemp -d "$dest/.export_XXXXXX")
+    CLEANUP_PATHS+=("$tmp" "$out")
+    print_step "Dumping database '$db' ($(human_size "$dsize"))..."
+    sudo -u postgres pg_dump --no-owner --format=p "$db" > "$tmp/dump.sql" || print_error "pg_dump failed for '$db'."
+    sudo -u postgres psql -d "$db" -tA -F $'\t' \
+        -c "SELECT name, latest_version FROM ir_module_module WHERE state = 'installed' ORDER BY name" > "$tmp/modules.tsv"
+    ver=$(inst_version "$u")
+    pgv=$(psql_pg "SHOW server_version" | awk '{print $1}')
+
+    print_step "Writing the .zip (filestore $(human_size "$fsize"))..."
+    python3 - "$out" "$tmp" "$fs" "$db" "$ver" "$pgv" <<'PY' || print_error "Could not write $out."
+import json, os, sys, zipfile
+out, tmp, fs, db, ver, pgv = sys.argv[1:7]
+mods = {}
+with open(os.path.join(tmp, "modules.tsv")) as f:
+    for line in f:
+        line = line.rstrip("\n")
+        if line:
+            name, _, v = line.partition("\t")
+            mods[name] = v
+major = ver.split(".")
+manifest = {
+    "odoo_dump": "1", "db_name": db, "version": ver, "major_version": ver,
+    "version_info": [int(major[0]) if major[0].isdigit() else major[0], int(major[1]) if len(major) > 1 and major[1].isdigit() else 0, 0, "final", 0, ""],
+    "pg_version": pgv, "modules": mods,
+}
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+    z.write(os.path.join(tmp, "dump.sql"), "dump.sql")
+    z.writestr("manifest.json", json.dumps(manifest, indent=4))
+    if fs and os.path.isdir(fs):
+        for root, dirs, files in os.walk(fs):
+            dirs.sort()
+            for name in sorted(files):
+                p = os.path.join(root, name)
+                z.write(p, os.path.join("filestore", os.path.relpath(p, fs)))
+PY
+    rm -rf "$tmp"
+    CLEANUP_PATHS=()       # the .zip is complete: keep it
+    chmod 600 "$out"
+    if [[ -n "$owner" ]]; then chown "$owner:" "$out"; fi
+    log_action "$u" "export db=$db file=$out"
+    print_info "Export ready: $out ($(du -sh "$out" | awk '{print $1}'))"
+    if [[ -n "$owner" ]]; then
+        echo "    Download (run on your computer):  scp $owner@$(hostname -I | awk '{print $1}'):$out ."
+    fi
+    echo "    Restore elsewhere: Odoo database manager → Restore, or  sudo odoo-manage import --instance <name> --file <zip>"
+    echo -e "  ${YELLOW}The file holds all data of '$db' (users, password hashes) — keep it private, delete it when done.${NC}"
+}
+
+# cmd_duplicate <instance> <db> <new_name> <neutralize>  — the source stays online
+cmd_duplicate() {
+    local u="$1" db="$2" new="$3" neutralize="$4" fs dsize fsize=0
+    require_instance "$u"
+    [[ -n "$db" && "$(db_owner "$db")" == "$u" ]] || print_error "Database '$db' does not belong to instance '$u'."
+    valid_db_name "$new" || print_error "Invalid database name '$new' (letters, digits, _ . - ; must start with a letter or digit)."
+    db_exists "$new" && print_error "A database named '$new' already exists on this server."
+    fs="$(filestore_root "$u")/$db"
+    dsize=$(db_size_bytes "$db")
+    space_check "$(pg_data_dir)" "$dsize" "copy of the database" || return 1
+    if [ -d "$fs" ]; then
+        fsize=$(du -sb "$fs" | awk '{print $1}')
+        space_check "$(filestore_root "$u")" "$fsize" "copy of the filestore" || return 1
+    else
+        fs=""
+    fi
+    print_section "Duplicate '$db' → '$new' on $u"
+    load_database "$u" "$new" false "$neutralize" true "$db" copy "$db" "$fs" true ""
+    log_action "$u" "duplicate db=$db to=$new neutralize=$neutralize"
+    print_info "Database '$new' created as a copy of '$db'."
+    if ! $neutralize; then
+        print_warn "Not neutralized: the copy sends e-mails and runs scheduled actions like the original."
+    fi
+}
+
+# cmd_rename_db <instance> <db> <new_name>  — the service is stopped briefly
+cmd_rename_db() {
+    local u="$1" db="$2" new="$3" was_active=false fs v
+    require_instance "$u"
+    [[ -n "$db" && "$(db_owner "$db")" == "$u" ]] || print_error "Database '$db' does not belong to instance '$u'."
+    valid_db_name "$new" || print_error "Invalid database name '$new' (letters, digits, _ . - ; must start with a letter or digit)."
+    db_exists "$new" && print_error "A database named '$new' already exists on this server."
+
+    print_section "Rename '$db' → '$new' on $u"
+    # Odoo's cron connects to every database: a rename needs no open connections.
+    if svc_active "$u"; then was_active=true; service_stop "$u"; fi
+    psql_pg "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $(pg_lit "$db")" >/dev/null || true
+    if ! psql_pg "ALTER DATABASE $(pg_ident "$db") RENAME TO $(pg_ident "$new")" >/dev/null; then
+        if $was_active; then systemctl start "${u}-server" || true; fi
+        print_error "Rename failed — '$db' is unchanged."
+    fi
+    fs="$(filestore_root "$u")"
+    if [ -d "$fs/$db" ]; then mv "$fs/$db" "$fs/$new"; print_info "Filestore moved → $fs/$new"; fi
+    v=$(conf_get "$u" dbfilter)
+    if [[ "$v" == "^${db//./\\.}\$" ]]; then
+        conf_set "$u" dbfilter "^${new//./\\.}\$"
+        print_info "dbfilter updated → ^${new//./\\.}\$"
+    fi
+    if $was_active; then service_start "$u"; fi
+    log_action "$u" "rename-db $db -> $new"
+    print_info "Database '$db' renamed to '$new'. Users log in again; links with ?db=$db need the new name."
+}
+
+# cmd_drop_db <instance> <db> <assume_yes> <backup:true|false>
+cmd_drop_db() {
+    local u="$1" db="$2" yes="$3" backup="$4" v
+    require_instance "$u"
+    [[ -n "$db" && "$(db_owner "$db")" == "$u" ]] || print_error "Database '$db' does not belong to instance '$u'."
+    if ! $yes; then confirm_typed "$db" "PERMANENTLY DELETE database '$db' of '$u' and its filestore" || return 1; fi
+    if $backup; then
+        backup_one_db "$u" "$db" || print_error "Backup failed — database '$db' was NOT deleted (use --no-backup to skip the backup)."
+    else
+        print_warn "No backup taken (--no-backup)."
+    fi
+    print_step "Deleting database '$db'..."
+    psql_pg "DROP DATABASE $(pg_ident "$db") WITH (FORCE)" >/dev/null
+    if valid_db_name "$db" && [ -d "$(filestore_root "$u")/$db" ]; then
+        rm -rf "$(filestore_root "$u")/${db:?}"
+    fi
+    v=$(conf_get "$u" dbfilter)
+    if [[ "$v" == "^${db//./\\.}\$" ]]; then
+        print_warn "dbfilter of '$u' still points to '$db' — change it: sudo odoo-manage dbfilter --instance $u --clear"
+    fi
+    log_action "$u" "drop-db $db backup=$backup"
+    print_info "Database '$db' deleted."
 }
 
 # Automatic backups: systemd service + timer per instance.
@@ -783,6 +1133,252 @@ EOF
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
+#  5) MODULES & UPDATES
+#  Safe order: backup every database → stop the service → update with the
+#  instance's config file (-c, so custom addons are found) → start → check.
+#  Any failure rolls back: the source goes back to the previous commit and the
+#  databases are restored from the backups taken just before.
+# ═════════════════════════════════════════════════════════════════════════════
+UPD_DBS=()      # databases being updated, in order
+UPD_BKS=()      # their backup directories (same index)
+
+wait_http() {   # wait_http <inst> → 0 once /web/login answers 200/303 (up to 60 s)
+    local i c
+    for i in $(seq 1 20); do
+        c=$(http_code "$1")
+        if [[ "$c" == 200 || "$c" == 303 ]]; then return 0; fi
+        sleep 3
+    done
+    return 1
+}
+
+# pip_requirements <inst>: install Odoo's requirements.txt of the current source
+# (with the same Python 3.10 pin fixes as install_odoo.sh).
+pip_requirements() {   # pip_requirements <inst> [setsid]  (setsid: immune to Ctrl+C)
+    local u="$1" req rc=0 pre=()
+    if [[ "${2:-}" == setsid ]]; then pre=(setsid -w); fi
+    req=$(mktemp /tmp/odoo-req.XXXXXX); chmod 644 "$req"
+    cp "/$u/${u}-server/requirements.txt" "$req"
+    sed -i -E \
+        -e 's/^gevent==21\.8\.0([ ;])/gevent==23.9.1\1/' \
+        -e 's/^greenlet==1\.1\.2([ ;])/greenlet==2.0.2\1/' \
+        -e 's/^cbor2==5\.4\.2(\.post1)?([ ;])/cbor2==5.4.6\2/' "$req"
+    print_step "Installing Python packages (requirements.txt)..."
+    "${pre[@]}" sudo -u "$u" "/$u/venv/bin/pip" install -q -r "$req" || rc=$?
+    rm -f "$req"
+    return "$rc"
+}
+
+# odoo_update_db <inst> <db> <modules|all> → 0 = updated.
+# Odoo exits non-zero when the update fails (it rolls back its own transaction).
+odoo_update_db() {
+    local u="$1" db="$2" mods="$3" lf pos=0 rc=0 errs=""
+    lf=$(conf_get "$u" logfile)
+    if [[ -n "$lf" && -f "$lf" ]]; then pos=$(stat -c %s "$lf"); fi
+    print_step "Updating '$mods' in '$db' (can take several minutes)..."
+    odoo_bin "$u" -c "$(conf_file "$u")" -d "$db" -u "$mods" \
+        --stop-after-init --workers 0 --no-http --log-level=warn || rc=$?
+    if [[ -n "$lf" && -f "$lf" ]]; then
+        errs=$(tail -c +$((pos + 1)) "$lf" | grep -E ' (ERROR|CRITICAL) ' | tail -n 8 | cut -c1-220 || true)
+    fi
+    if (( rc == 130 || rc == 143 )); then
+        print_warn "Update of '$db' interrupted."
+        return 1
+    elif (( rc != 0 )); then
+        print_warn "Odoo stopped with an error (exit $rc) while updating '$db'."
+        if [[ -n "$errs" ]]; then sed 's/^/      /' <<< "$errs"; fi
+        return 1
+    fi
+    if [[ -n "$errs" ]]; then
+        print_warn "'$db' updated, but Odoo logged errors — check them:"
+        sed 's/^/      /' <<< "$errs"
+    else
+        print_info "'$db' updated."
+    fi
+    return 0
+}
+
+# From the service stop on, Ctrl+C must not leave the instance half updated: the
+# running step (Odoo, pip, git) stops with an error and the normal rollback runs.
+update_guard_on() {
+    trap 'echo ""; print_warn "Ctrl+C — the update stops and is rolled back. Please wait."' INT TERM
+}
+
+# update_rollback <inst> <old_commit|""> <requirements_changed> <restore_count> <start>
+update_rollback() {
+    local u="$1" old="$2" req="$3" n="$4" start="$5" i
+    # The rollback itself must run to the end. Ignoring Ctrl+C here is not
+    # enough (sudo, psql and pg_restore install their own handlers), so every
+    # step runs in its own session (setsid): the terminal's Ctrl+C never reaches it.
+    trap '' INT TERM
+    print_warn "Rolling back... (Ctrl+C is ignored until this finishes)"
+    log_action "$u" "update rollback: source=${old:0:10} restore=${UPD_DBS[*]:0:$n}"
+    systemctl stop "${u}-server" 2>/dev/null || true
+    if [[ -n "$old" ]]; then
+        if setsid -w sudo -u "$u" git -C "/$u/${u}-server" reset --quiet --hard "$old"; then
+            print_info "Odoo source back at ${old:0:10}."
+        else
+            print_warn "Could not put the source back — run: sudo -u $u git -C /$u/${u}-server reset --hard $old"
+        fi
+        if $req; then pip_requirements "$u" setsid || print_warn "Could not reinstall the previous Python packages — check /$u/venv."; fi
+    fi
+    local rr
+    for (( i = 0; i < n; i++ )); do
+        # A separate process (this tool's own "restore" command): a failed
+        # restore does not stop the rollback of the other databases.
+        rr=0
+        setsid -w bash "$SELF_PATH" restore --instance "$u" --file "${UPD_BKS[i]}" \
+            --db "${UPD_DBS[i]}" --overwrite --yes </dev/null || rr=$?
+        (( rr == 0 )) || print_warn "Restore of '${UPD_DBS[i]}' failed — its backup: ${UPD_BKS[i]}"
+    done
+    if $start; then
+        systemctl start "${u}-server" || true
+        if wait_active "$u"; then print_info "Service ${u}-server is running again."
+        else print_warn "Service did not start — check: sudo tail -n 50 $(conf_get "$u" logfile)"; fi
+    fi
+    trap - INT TERM
+    return 0
+}
+
+# Back up every database in UPD_DBS (fills UPD_BKS). Nothing is changed when one fails.
+update_backups() {
+    local db
+    UPD_BKS=()
+    for db in "${UPD_DBS[@]}"; do
+        LAST_BACKUP_DIR=""
+        backup_one_db "$1" "$db" || print_error "Backup of '$db' failed — nothing was changed."
+        UPD_BKS+=("$LAST_BACKUP_DIR")
+    done
+}
+
+# cmd_update_modules <inst> <db|--all> <modules|all>
+cmd_update_modules() {
+    local u="$1" target="$2" mods="$3" db m i was_active=false
+    require_instance "$u"
+    mods=$(tr -d ' ' <<< "$mods")
+    [[ "$mods" =~ ^(all|[a-z0-9_]+(,[a-z0-9_]+)*)$ ]] \
+        || print_error "Use --modules all, or technical names separated by commas (e.g. sale,stock)."
+    if [[ "$target" == --all ]]; then
+        mapfile -t UPD_DBS < <(list_instance_dbs "$u")
+    else
+        [[ -n "$target" && "$(db_owner "$target")" == "$u" ]] || print_error "Database '$target' does not belong to instance '$u'."
+        UPD_DBS=("$target")
+    fi
+    [[ -n "${UPD_DBS[0]:-}" ]] || print_error "Instance '$u' has no databases."
+    if [[ "$mods" != all ]]; then
+        for db in "${UPD_DBS[@]}"; do
+            for m in ${mods//,/ }; do
+                [[ "$(sudo -u postgres psql -d "$db" -tAc "SELECT state FROM ir_module_module WHERE name = $(pg_lit "$m")" 2>/dev/null)" == installed ]] \
+                    || print_error "Module '$m' is not installed in '$db'. New modules are installed from Apps (Update Apps List first)."
+            done
+        done
+    fi
+
+    print_section "Update modules ($mods) — $u: ${UPD_DBS[*]}"
+    update_backups "$u"
+    update_guard_on
+    if svc_active "$u"; then was_active=true; service_stop "$u"; fi
+    for i in "${!UPD_DBS[@]}"; do
+        if ! odoo_update_db "$u" "${UPD_DBS[i]}" "$mods"; then
+            update_rollback "$u" "" false $((i + 1)) "$was_active"
+            print_error "Update failed in '${UPD_DBS[i]}' — database(s) restored from the backups taken before the update."
+        fi
+    done
+    if $was_active; then
+        systemctl start "${u}-server" || true
+        if ! wait_active "$u" || ! wait_http "$u"; then
+            update_rollback "$u" "" false "${#UPD_DBS[@]}" true
+            print_error "Odoo did not start after the update — database(s) restored from the backups."
+        fi
+        print_info "Service ${u}-server is running and answering."
+    fi
+    trap - INT TERM
+    log_action "$u" "update-modules $mods dbs=${UPD_DBS[*]}"
+    print_info "Modules updated ($mods) in: ${UPD_DBS[*]}"
+    echo "    Backups taken before the update: ${UPD_BKS[*]}"
+}
+
+# cmd_update_odoo <inst> <apply:true|false>   — without apply: only shows what is new
+cmd_update_odoo() {
+    local u="$1" apply="$2" src branch old new old_date new_date req=false was_active=false i
+    local g origin
+    require_instance "$u"
+    src="/$u/${u}-server"
+    [ -d "$src/.git" ] || print_error "$src is not a git checkout — it cannot be updated here."
+    g=(sudo -u "$u" git -C "$src")
+    branch=$("${g[@]}" rev-parse --abbrev-ref HEAD)
+    [[ "$branch" != HEAD ]] || print_error "The Odoo source is not on a branch (detached HEAD) — update it manually."
+    if [[ -n "$("${g[@]}" status --porcelain --untracked-files=no)" ]]; then
+        print_error "The Odoo source has local changes (see: sudo -u $u git -C $src status) — an update would overwrite them. Move custom code to /$u/custom/addons."
+    fi
+
+    print_section "Odoo source update — $u (branch $branch)"
+    print_step "Checking GitHub for a newer $branch..."
+    "${g[@]}" fetch --quiet --depth 1 origin "$branch" || print_error "Could not reach GitHub (git fetch failed) — nothing was changed."
+    old=$("${g[@]}" rev-parse HEAD)
+    new=$("${g[@]}" rev-parse FETCH_HEAD)
+    old_date=$("${g[@]}" log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' "$old")
+    if [[ "$old" == "$new" ]]; then
+        print_info "Already up to date: ${old:0:10} ($old_date)."
+        return 0
+    fi
+    new_date=$("${g[@]}" log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M' "$new")
+    row_info "Installed" "${old:0:10}  ($old_date)"
+    row_info "Available" "${new:0:10}  ($new_date)"
+    origin=$("${g[@]}" remote get-url origin 2>/dev/null || true); origin=${origin%.git}
+    if [[ "$origin" =~ ^https://github\.com/[^/]+/[^/]+$ ]]; then
+        row_info "Changes" "$origin/compare/${old:0:12}...${new:0:12}"
+    fi
+    if ! "${g[@]}" diff --quiet "$old" "$new" -- requirements.txt; then
+        req=true
+        row_warn "Python packages" "requirements.txt changed — the venv is updated too"
+    fi
+    mapfile -t UPD_DBS < <(list_instance_dbs "$u")
+    if [[ -z "${UPD_DBS[0]:-}" ]]; then UPD_DBS=(); fi
+    row_info "Databases" "${#UPD_DBS[@]} (each is backed up, then updated with -u all)"
+    echo ""
+    if ! $apply; then
+        if $INTERACTIVE; then
+            ask_yes_no "Update Odoo now? The service stops during the update." n || return 0
+        else
+            echo "  Apply with:  sudo odoo-manage update-odoo --instance $u --yes"
+            return 0
+        fi
+    fi
+
+    update_backups "$u"
+    update_guard_on
+    if svc_active "$u"; then was_active=true; service_stop "$u"; fi
+    print_step "Switching the source to ${new:0:10}..."
+    if ! "${g[@]}" reset --quiet --hard "$new"; then
+        update_rollback "$u" "$old" false 0 "$was_active"
+        print_error "Could not switch the source — put back to ${old:0:10}, databases unchanged."
+    fi
+    if $req && ! pip_requirements "$u"; then
+        update_rollback "$u" "$old" true 0 "$was_active"
+        print_error "Python packages could not be installed — source put back to ${old:0:10}, databases unchanged."
+    fi
+    for i in "${!UPD_DBS[@]}"; do
+        if ! odoo_update_db "$u" "${UPD_DBS[i]}" all; then
+            update_rollback "$u" "$old" "$req" $((i + 1)) "$was_active"
+            print_error "Update failed in '${UPD_DBS[i]}' — source back at ${old:0:10}, database(s) restored from the backups."
+        fi
+    done
+    if $was_active; then
+        systemctl start "${u}-server" || true
+        if ! wait_active "$u" || ! wait_http "$u"; then
+            update_rollback "$u" "$old" "$req" "${#UPD_DBS[@]}" true
+            print_error "Odoo did not start after the update — source back at ${old:0:10}, database(s) restored."
+        fi
+        print_info "Service ${u}-server is running and answering."
+    fi
+    trap - INT TERM
+    log_action "$u" "update-odoo $branch ${old:0:10} -> ${new:0:10} dbs=${UPD_DBS[*]}"
+    print_info "Odoo $branch updated: ${old:0:10} ($old_date) → ${new:0:10} ($new_date)."
+    if [[ ${#UPD_BKS[@]} -gt 0 ]]; then echo "    Backups taken before the update: ${UPD_BKS[*]}"; fi
+}
+
+# ═════════════════════════════════════════════════════════════════════════════
 #  6) SECURITY
 # ═════════════════════════════════════════════════════════════════════════════
 cmd_security_report() {
@@ -801,7 +1397,9 @@ cmd_security_report() {
     else row_warn "Master password" "short — change it (menu 6 → 4)"; fi
 
     v=$(conf_get "$u" list_db | tr '[:upper:]' '[:lower:]')
-    if [[ "$v" == "false" || "$v" == "0" ]]; then row_ok "Database manager" "disabled (list_db = False)"
+    if [ -f "${DBM_STATE_PREFIX}$u" ]; then
+        row_warn "Database manager" "OPEN for $(dbm_state_get "$u" ip) until $(date -d "@$(dbm_state_get "$u" until)" '+%H:%M') (temporary)"
+    elif [[ "$v" == "false" || "$v" == "0" ]]; then row_ok "Database manager" "disabled (list_db = False)"
     elif [ -f "$site" ] && grep -q 'web/database' "$site"; then row_ok "Database manager" "blocked by Nginx (list_db still on)"
     else row_bad "Database manager" "reachable — disable list_db (menu 6 → 2)"; fi
 
@@ -833,7 +1431,78 @@ cmd_security_report() {
     else
         row_bad "Firewall (UFW)" "inactive"
     fi
+    server_security_rows
     echo ""
+}
+
+# Server-wide checks (report only — nothing is changed; SSH settings are never
+# touched automatically, a mistake there locks the admin out).
+SERVER_PREP_DOC="docs/server-preparation.md"
+server_security_rows() {
+    local sshd_t v kbd f2b auto reboot cronhits swap_b tz pkgs
+    echo ""
+    echo -e "  ${BOLD}Server${NC}  ${DIM}(how to fix: $SERVER_PREP_DOC)${NC}"
+
+    # Effective SSH settings (sshd -T resolves sshd_config.d/ and defaults).
+    sshd_t=$(sshd -T 2>/dev/null || true)
+    if [[ -n "$sshd_t" ]]; then
+        v=$(awk '$1 == "passwordauthentication" {print $2}' <<< "$sshd_t")
+        kbd=$(awk '$1 == "kbdinteractiveauthentication" {print $2}' <<< "$sshd_t")
+        if [[ "$v" == no && "$kbd" != yes ]]; then row_ok "SSH login" "keys only (passwords refused)"
+        else row_warn "SSH login" "passwords accepted — use SSH keys and set PasswordAuthentication no"; fi
+        v=$(awk '$1 == "permitrootlogin" {print $2}' <<< "$sshd_t")
+        case "$v" in
+            no)                                  row_ok   "SSH root login" "refused" ;;
+            prohibit-password|without-password)  row_ok   "SSH root login" "keys only" ;;
+            forced-commands-only)                row_ok   "SSH root login" "forced commands only" ;;
+            *)                                   row_bad  "SSH root login" "allowed with a password — set PermitRootLogin no" ;;
+        esac
+    else
+        row_info "SSH" "settings could not be read (sudo sshd -T) — not checked"
+    fi
+
+    if systemctl is-active --quiet fail2ban 2>/dev/null; then
+        if fail2ban-client status sshd >/dev/null 2>&1; then
+            row_ok "fail2ban" "active, sshd jail on ($(fail2ban-client status sshd 2>/dev/null | awk -F: '/Currently banned/ {gsub(/[[:space:]]/, "", $2); print $2}') banned now)"
+        else row_warn "fail2ban" "active, but no sshd jail"; fi
+    elif command -v fail2ban-client >/dev/null 2>&1; then row_warn "fail2ban" "installed but not running"
+    else row_warn "fail2ban" "not installed (sudo apt install fail2ban)"; fi
+
+    auto=$(apt-config dump 2>/dev/null | sed -nE 's/^APT::Periodic::Unattended-Upgrade "([0-9]+)";/\1/p' | tail -n 1)
+    if dpkg -s unattended-upgrades >/dev/null 2>&1 && [[ "${auto:-0}" != 0 ]]; then
+        reboot=$(apt-config dump 2>/dev/null | sed -nE 's/^Unattended-Upgrade::Automatic-Reboot "([a-z]+)";/\1/p' | tail -n 1)
+        if [[ "$reboot" == true ]]; then
+            v=$(apt-config dump 2>/dev/null | sed -nE 's/^Unattended-Upgrade::Automatic-Reboot-Time "([^"]*)";/\1/p' | tail -n 1)
+            row_ok "Security updates" "automatic, reboot when needed at ${v:-02:00}"
+        else
+            row_ok "Security updates" "automatic (reboot by hand when 'Reboot needed' shows)"
+        fi
+    else
+        row_warn "Security updates" "not automatic — sudo apt install unattended-upgrades"
+    fi
+
+    # A cron job that upgrades and reboots every day fights unattended-upgrades
+    # for the apt lock and restarts Odoo daily even when nothing needs it.
+    cronhits=$( { crontab -l -u root 2>/dev/null; cat /etc/crontab /etc/cron.d/* 2>/dev/null; } \
+                | grep -vE '^[[:space:]]*#' \
+                | grep -E 'apt(-get)?[[:space:]].*upgrade|(^|[;&|[:space:]/])(reboot|shutdown[[:space:]]+-r)([[:space:];&|]|$)' | head -n 1 || true)
+    if [[ -n "$cronhits" ]]; then row_warn "Cron upgrade/reboot" "a cron job upgrades or reboots the server — use unattended-upgrades instead"
+    else row_ok "Cron upgrade/reboot" "none"; fi
+
+    if [ -f /var/run/reboot-required ]; then
+        pkgs=$(sort -u /var/run/reboot-required.pkgs 2>/dev/null | head -n 3 | paste -sd, - || true)
+        row_warn "Reboot needed" "updates wait for a reboot${pkgs:+ ($pkgs)}"
+    else
+        row_ok "Reboot needed" "no"
+    fi
+
+    swap_b=$(free -b | awk '/^Swap:/ {print $2}')
+    if (( ${swap_b:-0} > 0 )); then row_ok "Swap" "$(human_size "$swap_b")"
+    else row_warn "Swap" "none — Odoo processes are killed when RAM runs out"; fi
+
+    tz=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo '?')
+    row_info "Timezone" "$tz (backup times and logs use it)"
+    return 0
 }
 
 cmd_list_db() {   # cmd_list_db <instance> <on|off>
@@ -954,6 +1623,196 @@ cmd_cf_refresh() {   # cmd_cf_refresh <prune:true|false>
     log_action "server" "cf-refresh added=$added stale=${#stale[@]} prune=$prune"
 }
 
+# ─── Database manager (/web/database), opened temporarily for one IP ─────────
+# install_odoo.sh blocks /web/database in Nginx. "Open" lets one IP through for
+# a limited time (and turns list_db on if it was off); a persistent systemd
+# timer closes it again — also after a reboot.
+DBM_STATE_PREFIX="$MANIFEST_DIR/.dbmanager_"
+dbm_unit() { echo "odoo-dbmanager-close-$1"; }
+dbm_state_get() { sed -nE "s/^${2}=//p" "${DBM_STATE_PREFIX}$1" 2>/dev/null | head -n 1; }
+
+# dbm_rewrite <site> <443|80|any> <body file>: replace the body of the
+# "location ~* ^/web/database" block(s) in the server listening on that port.
+dbm_rewrite() {
+    local site="$1" want="$2" body="$3" tmp
+    tmp=$(mktemp)
+    if ! awk -v want="$want" -v body="$body" '
+        /^[[:space:]]*server[[:space:]]*[{]/                   { srv = "" }
+        /^[[:space:]]*listen[[:space:]]+(\[::\]:)?443[^0-9]/   { srv = "443" }
+        /^[[:space:]]*listen[[:space:]]+(\[::\]:)?80[^0-9]/    { if (srv == "") srv = "80" }
+        skip { if ($0 ~ /^[[:space:]]*[}][[:space:]]*$/) { skip = 0; print }; next }
+        /^[[:space:]]*location[[:space:]]+~[*][[:space:]]+\^\/web\/database[[:space:]]*[{]/ && (want == "any" || srv == want) {
+            print
+            while ((getline line < body) > 0) print line
+            close(body); skip = 1; n++; next
+        }
+        { print }
+        END { exit (n > 0 ? 0 : 3) }' "$site" > "$tmp"; then
+        rm -f "$tmp"; return 3
+    fi
+    cat "$tmp" > "$site"; rm -f "$tmp"
+}
+
+dbm_close() {   # dbm_close <instance>
+    local u="$1" site="/etc/nginx/sites-available/$1" state="${DBM_STATE_PREFIX}$1" unit body bak listdb="" was_open=false
+    unit=$(dbm_unit "$u")
+    if [ -f "$site" ] && grep -q 'odoo-manage db-manager: OPEN' "$site"; then
+        was_open=true
+        body=$(mktemp); bak=$(mktemp)
+        printf '%s\n' \
+            "        # Plain-text body: Nginx's default error page names the server software" \
+            '        default_type text/plain;' \
+            '        return 403 "403 Forbidden\n";' > "$body"
+        cp "$site" "$bak"
+        dbm_rewrite "$site" any "$body" || true
+        rm -f "$body"
+        if nginx -t >/dev/null 2>&1; then
+            systemctl reload nginx; rm -f "$bak"
+        else
+            cat "$bak" > "$site"; rm -f "$bak"
+            print_error "Nginx rejected the closed configuration — the database manager is still OPEN; check $site."
+        fi
+    fi
+    if [ -f "$state" ]; then
+        was_open=true
+        listdb=$(dbm_state_get "$u" listdb)
+        if [[ "$listdb" == off ]]; then
+            conf_set "$u" list_db False
+            if svc_active "$u"; then service_restart "$u"; fi
+        fi
+        rm -f "$state"
+    fi
+    if [ -f "/etc/systemd/system/$unit.timer" ]; then
+        systemctl disable --now "$unit.timer" >/dev/null 2>&1 || true
+        rm -f "/etc/systemd/system/$unit.timer" "/etc/systemd/system/$unit.service"
+        systemctl daemon-reload
+    fi
+    if $was_open; then
+        log_action "$u" "db-manager closed"
+        print_security "Database manager of '$u' is CLOSED (/web/database blocked by Nginx$([[ "$listdb" == off ]] && echo ', list_db = False' || true))."
+    else
+        print_info "Database manager of '$u' is already closed."
+    fi
+}
+
+# cmd_db_manager <instance> <open|close|status> [minutes] [ip]
+cmd_db_manager() {
+    local u="$1" action="$2" minutes="${3:-15}" ip="${4:-}" site state listen=80 scheme=http
+    local upstream until until_txt body bak listdb_was=on lv unit dom
+    require_instance "$u"
+    site="/etc/nginx/sites-available/$u"; state="${DBM_STATE_PREFIX}$u"
+    case "$action" in
+        status)
+            if [ -f "$state" ]; then
+                row_warn "Database manager" "OPEN for $(dbm_state_get "$u" ip) until $(date -d "@$(dbm_state_get "$u" until)" '+%Y-%m-%d %H:%M')"
+            else
+                row_ok "Database manager" "closed"
+            fi
+            return 0 ;;
+        close) dbm_close "$u"; return 0 ;;
+        open)  ;;
+        *)     print_error "Use --open, --close or --status." ;;
+    esac
+
+    [ -f "$site" ] || print_error "'$u' has no Nginx site: its database manager is reached directly on port $(conf_get "$u" http_port) and controlled only by list_db (odoo-manage list-db)."
+    [[ "$minutes" =~ ^[0-9]+$ ]] && (( minutes >= 5 && minutes <= 120 )) || print_error "--minutes must be between 5 and 120."
+    # The IP of this SSH session (the browser usually has the same one).
+    [[ -n "$ip" ]] || ip=$(who -m 2>/dev/null | sed -nE 's/.*\(([0-9a-fA-F:.]+)\).*/\1/p' | head -n 1)
+    [[ "$ip" =~ ^[0-9a-fA-F:.]+$ && "$ip" == *[.:]* ]] \
+        || print_error "Could not detect your IP address — pass the address your browser uses with --ip."
+    # Behind the Cloudflare lock Nginx must see the visitor's IP, not Cloudflare's.
+    if ufw status 2>/dev/null | grep -qE '^(80|443)/tcp( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+[0-9a-fA-F:.]+/[0-9]+' \
+       && [ ! -f "$CF_REALIP_CONF" ]; then
+        print_error "Cloudflare lock without the real-IP configuration — run 'sudo odoo-manage cf-refresh' first."
+    fi
+    if [[ -n "$(inst_cert "$u")" ]]; then listen=443; scheme=https; fi
+    upstream=$(sed -nE 's/^upstream[[:space:]]+([A-Za-z0-9_]+)[[:space:]]*[{].*/\1/p' "$site" | head -n 1)
+    [[ -n "$upstream" ]] || print_error "Could not read the Odoo upstream from $site."
+
+    # Opened again (new IP / time): keep the list_db state saved the first time.
+    if [ -f "$state" ]; then
+        listdb_was=$(dbm_state_get "$u" listdb)
+    else
+        lv=$(conf_get "$u" list_db | tr '[:upper:]' '[:lower:]')
+        if [[ "$lv" == false || "$lv" == 0 ]]; then listdb_was=off; fi
+    fi
+    until=$(( $(date +%s) + minutes * 60 ))
+    until_txt=$(date -d "@$until" '+%Y-%m-%d %H:%M')
+
+    body=$(mktemp); bak=$(mktemp)
+    printf '%s\n' \
+        "        # odoo-manage db-manager: OPEN for $ip until $until_txt — closes automatically" \
+        "        allow $ip;" \
+        '        deny all;' \
+        "        proxy_pass http://$upstream;" \
+        '        proxy_http_version 1.1;' \
+        '        proxy_set_header Host $host;' \
+        '        proxy_set_header X-Real-IP $remote_addr;' \
+        '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+        '        proxy_set_header X-Forwarded-Proto $scheme;' \
+        '        proxy_set_header X-Forwarded-Host $host;' \
+        '        proxy_read_timeout 3600;' \
+        '        proxy_send_timeout 3600;' \
+        '        client_max_body_size 4G;' > "$body"
+    cp "$site" "$bak"
+    if ! dbm_rewrite "$site" "$listen" "$body"; then
+        rm -f "$body" "$bak"
+        print_error "No /web/database block for port $listen in $site (site not created by install_odoo.sh?)."
+    fi
+    rm -f "$body"
+    if ! nginx -t >/dev/null 2>&1; then
+        cat "$bak" > "$site"; rm -f "$bak"
+        print_error "Nginx rejected the change — site restored, nothing opened."
+    fi
+    rm -f "$bak"
+    systemctl reload nginx
+
+    if [[ "$listdb_was" == off && ! -f "$state" ]]; then
+        conf_unset "$u" list_db
+        if svc_active "$u"; then service_restart "$u"; fi
+    fi
+    printf 'ip=%s\nuntil=%s\nlistdb=%s\n' "$ip" "$until" "$listdb_was" > "$state"
+    chmod 600 "$state"
+
+    # Close automatically. Persistent=true: after a reboot a missed close runs at once.
+    install_tool_copy
+    unit=$(dbm_unit "$u")
+    cat > "/etc/systemd/system/$unit.service" <<EOF
+[Unit]
+Description=Close the Odoo database manager of $u (odoo-manage)
+
+[Service]
+Type=oneshot
+ExecStart=$TOOL_BIN db-manager --instance $u --close
+EOF
+    cat > "/etc/systemd/system/$unit.timer" <<EOF
+[Unit]
+Description=Close the Odoo database manager of $u at $until_txt
+
+[Timer]
+OnCalendar=$(date -d "@$until" '+%Y-%m-%d %H:%M:%S')
+Persistent=true
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$unit.timer" >/dev/null 2>&1
+    systemctl restart "$unit.timer"
+
+    log_action "$u" "db-manager open ip=$ip until=$until_txt"
+    dom=$(inst_domain "$u")
+    print_security "Database manager of '$u' is OPEN for $ip until $until_txt (closes automatically)."
+    echo "    Open      : $scheme://$dom/web/database/manager"
+    echo "    Close now : sudo odoo-manage db-manager --instance $u --close"
+    echo "    403 Forbidden? Your browser uses another IP (e.g. IPv6) — open again with --ip <that address>."
+    echo "    Large backups: uploads through Cloudflare stop at 100 MB — use 'odoo-manage import' instead."
+    if [[ "$scheme" == http ]]; then
+        print_warn "No SSL: the master password travels unencrypted — use this only from a trusted network."
+    fi
+}
+
 # ═════════════════════════════════════════════════════════════════════════════
 #  9) DELETE (delegates to delete_odoo.sh — the single tested deletion path)
 # ═════════════════════════════════════════════════════════════════════════════
@@ -970,6 +1829,13 @@ cmd_delete() {   # cmd_delete <instance> [delete_odoo.sh options…]
             systemctl daemon-reload
             print_info "Automatic backup schedule of '$u' removed (backups in $BACKUP_ROOT/$u kept)."
         fi
+        local dbm; dbm=$(dbm_unit "$u")
+        if [ -f "/etc/systemd/system/$dbm.timer" ]; then
+            systemctl disable --now "$dbm.timer" >/dev/null 2>&1 || true
+            rm -f "/etc/systemd/system/$dbm.timer" "/etc/systemd/system/$dbm.service"
+            systemctl daemon-reload
+        fi
+        rm -f "${DBM_STATE_PREFIX}$u"
         log_action "$u" "deleted (via delete_odoo.sh $*)"
     fi
 }
@@ -1062,12 +1928,17 @@ menu_service() {
 }
 
 menu_databases() {
-    local c db login
+    local c db login new neu bk f ow ip m
     while true; do
         menu_header
         echo "   1) List databases"
         echo "   2) Create a new database"
-        echo -e "   ${DIM}3) Duplicate / rename          (coming in a later version)${NC}"
+        echo "   3) Duplicate a database (test copy)"
+        echo "   4) Rename a database"
+        echo "   5) Delete a database"
+        echo "   6) Import an Odoo backup (.zip / .dump)"
+        echo "   7) Export a database (Odoo .zip)"
+        echo "   8) Database manager in the browser (open temporarily)"
         echo "   0) Back"
         read -rp "  Select: " c || return 0
         case "$c" in
@@ -1075,6 +1946,56 @@ menu_databases() {
             2) read -rp "  New database name: " db || db=""
                read -rp "  Administrator login [admin]: " login || login=""
                run_action cmd_create_db "$CUR" "$db" "${login:-admin}"; pause ;;
+            3) PICKED_DB=""
+               if pick_db; then
+                   read -rp "  Name of the copy [${PICKED_DB}_test]: " new || new=""
+                   neu=false
+                   ask_yes_no "Neutralize the copy (no e-mails, no scheduled actions — recommended)?" y && neu=true
+                   run_action cmd_duplicate "$CUR" "$PICKED_DB" "${new:-${PICKED_DB}_test}" "$neu"
+               fi
+               pause ;;
+            4) PICKED_DB=""
+               if pick_db; then
+                   read -rp "  New name for '$PICKED_DB': " new || new=""
+                   if [[ -n "$new" ]] && ask_yes_no "Rename '$PICKED_DB' to '$new'? Users of '$CUR' are disconnected briefly." n; then
+                       run_action cmd_rename_db "$CUR" "$PICKED_DB" "$new"
+                   fi
+               fi
+               pause ;;
+            5) PICKED_DB=""
+               if pick_db; then
+                   bk=true
+                   ask_yes_no "Back up '$PICKED_DB' before deleting it?" y || bk=false
+                   run_action cmd_drop_db "$CUR" "$PICKED_DB" false "$bk"
+               fi
+               pause ;;
+            6) echo "  Copy the file to the server first, e.g. from your computer:"
+               echo "    scp backup.zip <user>@<server>:~/"
+               read -rp "  Path of the .zip or .dump file: " f || f=""
+               f="${f/#\~/$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)}"
+               read -rp "  Database name [name inside the backup]: " db || db=""
+               ow=false; neu=false
+               if [[ -n "$db" ]] && db_exists "$db"; then
+                   ask_yes_no "Database '$db' exists — replace it?" n && ow=true
+               fi
+               ask_yes_no "Neutralize it (a test copy: no e-mails, no scheduled actions)?" n && neu=true
+               if [[ -n "$f" ]] && { [[ -z "$db" ]] || ! db_exists "$db" || $ow; }; then
+                   run_action cmd_import "$CUR" "$f" "$db" "$ow" "$neu" false
+               fi
+               pause ;;
+            7) PICKED_DB=""; pick_db && run_action cmd_export "$CUR" "$PICKED_DB"; pause ;;
+            8) run_action cmd_db_manager "$CUR" status
+               echo "    1) Open for my IP   2) Close now   0) Back"
+               read -rp "  Select: " m || m=0
+               case "$m" in
+                   1) ip=$(who -m 2>/dev/null | sed -nE 's/.*\(([0-9a-fA-F:.]+)\).*/\1/p' | head -n 1)
+                      read -rp "  Your IP address (as your browser sees it) [${ip:-?}]: " f || f=""
+                      read -rp "  Minutes to stay open (5–120) [15]: " new || new=""
+                      run_action cmd_db_manager "$CUR" open "${new:-15}" "${f:-$ip}" ;;
+                   2) run_action cmd_db_manager "$CUR" close ;;
+                   *) ;;
+               esac
+               pause ;;
             0) return 0 ;;
             *) ;;
         esac
@@ -1164,6 +2085,32 @@ menu_restore() {
     run_action cmd_restore "$CUR" "$bdir" "$target" "$ow" "$neu"
 }
 
+menu_updates() {
+    local c mods
+    while true; do
+        menu_header
+        echo "   1) Update modules in one database"
+        echo "   2) Update modules in all databases"
+        echo "   3) Update Odoo (new code from GitHub, same version)"
+        echo "   0) Back"
+        echo -e "  ${DIM}Every update backs up the database(s) first and rolls back if it fails.${NC}"
+        read -rp "  Select: " c || return 0
+        case "$c" in
+            1|2) PICKED_DB="--all"
+                 if [[ "$c" == 1 ]]; then PICKED_DB=""; pick_db || { pause; continue; }; fi
+                 echo "  Technical names separated by commas (e.g. sale,stock), or 'all'."
+                 read -rp "  Modules to update: " mods || mods=""
+                 if [[ -n "$mods" ]] && ask_yes_no "Update '$mods' in $([[ "$PICKED_DB" == --all ]] && echo 'all databases' || echo "'$PICKED_DB'")? The service stops during the update." n; then
+                     run_action cmd_update_modules "$CUR" "$PICKED_DB" "$mods"
+                 fi
+                 pause ;;
+            3) run_action cmd_update_odoo "$CUR" false; pause ;;
+            0) return 0 ;;
+            *) ;;
+        esac
+    done
+}
+
 menu_security() {
     local c v
     while true; do
@@ -1221,7 +2168,7 @@ interactive_main() {
         echo "   2) Service control"
         echo "   3) Databases"
         echo "   4) Backup & Restore"
-        echo -e "   ${DIM}5) Modules & Updates           (coming in a later version)${NC}"
+        echo "   5) Modules & Updates"
         echo "   6) Security"
         echo -e "   ${DIM}7) Nginx & SSL                 (coming in a later version)${NC}"
         echo -e "   ${DIM}8) Performance                 (coming in a later version)${NC}"
@@ -1234,9 +2181,10 @@ interactive_main() {
             2) menu_service ;;
             3) menu_databases ;;
             4) menu_backup ;;
+            5) menu_updates ;;
             6) menu_security ;;
             9) menu_delete ;;
-            5|7|8) print_warn "Planned for a later version."; pause ;;
+            7|8) print_warn "Planned for a later version."; pause ;;
             s|S) pick_instance force ;;
             0|q|Q) exit 0 ;;
             *) ;;
@@ -1260,6 +2208,14 @@ Commands:
   start|stop|restart --instance N        Service control
   dbs        --instance N                List databases
   create-db  --instance N --db NAME [--login LOGIN]
+  duplicate  --instance N --db NAME --to NEW [--neutralize]   Copy (source stays online)
+  rename-db  --instance N --db NAME --to NEW                  Service stops briefly
+  drop-db    --instance N --db NAME [--no-backup] [--yes]     Backup first by default
+  import     --instance N --file FILE.zip|.dump [--db NAME] [--overwrite] [--neutralize] [--yes]
+  export     --instance N --db NAME                           Odoo .zip with filestore
+  db-manager --instance N (--open [--minutes M] [--ip IP] | --close | --status)
+  update-modules --instance N (--db NAME | --all) --modules LIST|all
+  update-odoo    --instance N [--yes]      Without --yes: only shows what is new
   backup     --instance N (--db NAME | --all) [--keep K]
   backups    --instance N                List backups
   restore    --instance N --file DIR [--db NAME] [--overwrite] [--neutralize] [--yes]
@@ -1279,12 +2235,14 @@ EOF
 main() {
     [[ "$EUID" -eq 0 ]] || { echo -e "${RED}[✖ ERROR]${NC} Run as root: sudo $0 $*" >&2; exit 1; }
     cd /   # sudo -u postgres … must not start in /root (permission warnings)
+    trap cleanup_on_exit EXIT
 
     if [[ $# -eq 0 ]]; then interactive_main; exit 0; fi
 
     local cmd="$1"; shift
     local inst="" db="" all=false keep="" file="" login="admin" overwrite=false neutralize=false yes=false
     local mode="" at="02:30" value="" prune=false del_args=()
+    local to="" ip="" minutes="15" dbm="" backup=true modules=""
     need() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || print_error "Option '$1' requires a value (see --help)."; }
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -1305,6 +2263,14 @@ main() {
             --value)      need "$@"; value="$2"; shift 2 ;;
             --clear)      value="--clear"; shift ;;
             --prune)      prune=true; shift ;;
+            --to)         need "$@"; to="$2"; shift 2 ;;
+            --ip)         need "$@"; ip="$2"; shift 2 ;;
+            --minutes)    need "$@"; minutes="$2"; shift 2 ;;
+            --open)       dbm="open"; shift ;;
+            --close)      dbm="close"; shift ;;
+            --status)     dbm="status"; shift ;;
+            --no-backup)  backup=false; shift ;;
+            --modules)    need "$@"; modules="$2"; shift 2 ;;
             --backup|--keep-db|--force|--dry-run) del_args+=("$1"); shift ;;
             -h|--help)    show_help; exit 0 ;;
             *)            print_error "Unknown option '$1' (see --help)." ;;
@@ -1325,6 +2291,19 @@ main() {
         restore)         [[ -n "$file" ]] || print_error "Missing --file <backup dir>."
                          [[ -n "$db" ]] || db=$(info_get "${file%/}" database)
                          cmd_restore "$inst" "$file" "$db" "$overwrite" "$neutralize" "$yes" ;;
+        duplicate)       [[ -n "$db" && -n "$to" ]] || print_error "Use --db NAME --to NEW_NAME."
+                         cmd_duplicate "$inst" "$db" "$to" "$neutralize" ;;
+        rename-db)       [[ -n "$db" && -n "$to" ]] || print_error "Use --db NAME --to NEW_NAME."
+                         cmd_rename_db "$inst" "$db" "$to" ;;
+        drop-db)         [[ -n "$db" ]] || print_error "Missing --db NAME."; cmd_drop_db "$inst" "$db" "$yes" "$backup" ;;
+        import)          [[ -n "$file" ]] || print_error "Missing --file <backup .zip or .dump>."
+                         cmd_import "$inst" "$file" "$db" "$overwrite" "$neutralize" "$yes" ;;
+        export)          [[ -n "$db" ]] || print_error "Missing --db NAME."; cmd_export "$inst" "$db" ;;
+        update-modules)  [[ -n "$modules" ]] || print_error "Missing --modules LIST (or --modules all)."
+                         if $all; then cmd_update_modules "$inst" --all "$modules"
+                         else [[ -n "$db" ]] || print_error "Use --db NAME or --all."; cmd_update_modules "$inst" "$db" "$modules"; fi ;;
+        update-odoo)     cmd_update_odoo "$inst" "$yes" ;;
+        db-manager)      cmd_db_manager "$inst" "${dbm:-status}" "$minutes" "$ip" ;;
         schedule)        [[ -n "$mode" ]] || print_error "Use --daily, --weekly or --off."; cmd_schedule "$inst" "$mode" "${keep:-7}" "$at" ;;
         security)        cmd_security_report "$inst" ;;
         list-db)         [[ "$mode" == on || "$mode" == off ]] || print_error "Use --on or --off."; cmd_list_db "$inst" "$mode" ;;
@@ -1332,7 +2311,7 @@ main() {
         master-password) cmd_master_password "$inst" ;;
         cf-refresh)      cmd_cf_refresh "$prune" ;;
         delete)          cmd_delete "$inst" "${del_args[@]}" ;;
-        help)            show_help ;;
+        help|-h|--help)  show_help ;;
         *)               print_error "Unknown command '$cmd' (see --help)." ;;
     esac
 }

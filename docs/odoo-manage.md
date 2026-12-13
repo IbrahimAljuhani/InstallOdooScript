@@ -7,6 +7,7 @@
 - [Commands](#commands)
 - [Health check](#health-check)
 - [Databases](#databases)
+- [Updates](#updates)
 - [Backups](#backups)
 - [Restore](#restore)
 - [Automatic backups](#automatic-backups)
@@ -48,7 +49,7 @@ Pick an instance, then:
    2) Service control
    3) Databases
    4) Backup & Restore
-   5) Modules & Updates           (coming in a later version)
+   5) Modules & Updates
    6) Security
    7) Nginx & SSL                 (coming in a later version)
    8) Performance                 (coming in a later version)
@@ -59,8 +60,9 @@ Pick an instance, then:
 | Menu | Actions |
 |---|---|
 | 2 Service control | status, start, stop, restart, live log, last 100 log lines |
-| 3 Databases | list, create |
+| 3 Databases | list, create, duplicate, rename, delete, import (.zip / .dump), export (.zip), open the web database manager temporarily |
 | 4 Backup & Restore | back up now (one or all databases), restore, list backups, schedule, clean old backups |
+| 5 Modules & Updates | update modules in one or all databases, update Odoo's source |
 | 6 Security | security report, `list_db`, `dbfilter`, new master password, refresh Cloudflare ranges |
 | 9 Delete instance | delete, with optional backup and `--keep-db` |
 
@@ -74,6 +76,14 @@ sudo odoo-manage status     --instance N
 sudo odoo-manage start|stop|restart --instance N
 sudo odoo-manage dbs        --instance N
 sudo odoo-manage create-db  --instance N --db NAME [--login LOGIN]
+sudo odoo-manage duplicate  --instance N --db NAME --to NEW [--neutralize]
+sudo odoo-manage rename-db  --instance N --db NAME --to NEW
+sudo odoo-manage drop-db    --instance N --db NAME [--no-backup] [--yes]
+sudo odoo-manage import     --instance N --file FILE [--db NAME] [--overwrite] [--neutralize] [--yes]
+sudo odoo-manage export     --instance N --db NAME
+sudo odoo-manage db-manager --instance N (--open [--minutes M] [--ip IP] | --close | --status)
+sudo odoo-manage update-modules --instance N (--db NAME | --all) --modules LIST|all
+sudo odoo-manage update-odoo    --instance N [--yes]
 sudo odoo-manage backup     --instance N (--db NAME | --all) [--keep K]
 sudo odoo-manage backups    --instance N
 sudo odoo-manage restore    --instance N --file DIR [--db NAME] [--overwrite] [--neutralize] [--yes]
@@ -122,8 +132,146 @@ Creating a database:
 Use `--login` to choose another administrator login. Change the password after the
 first login.
 
-You can also create databases from Odoo's web database manager, if `list_db` is on
-and Nginx allows it. The tool's way is safer, because the manager stays blocked.
+Every database task below works from the server, so Odoo's web database manager can
+stay blocked.
+
+### Duplicate, rename, delete
+
+```bash
+# Test copy of the live database: no e-mails, no scheduled actions
+sudo odoo-manage duplicate --instance prod --db mycompany --to mycompany_test --neutralize
+
+sudo odoo-manage rename-db --instance prod --db mycompany_test --to staging
+sudo odoo-manage drop-db   --instance prod --db staging
+```
+
+| Command | What it does |
+|---|---|
+| `duplicate` | Copies the database and its filestore while the original stays online. The copy gets a new `database.uuid`. |
+| `rename-db` | Stops the service for a moment, renames the database and its filestore, and updates a `dbfilter` that named the old database. Users log in again. |
+| `drop-db` | Asks you to type the name, backs the database up first (skip with `--no-backup`), then deletes the database and its filestore. |
+
+### Import and export (Odoo .zip)
+
+The `.zip` format is the one Odoo's database manager uses (`dump.sql`, `filestore/`,
+`manifest.json`). Use it to move a database between servers, or from Odoo.sh.
+
+```bash
+# On your computer: copy the file to the server
+scp mycompany.zip admin@203.0.113.10:~/
+
+# On the server
+sudo odoo-manage import --instance prod --file ~/mycompany.zip
+sudo odoo-manage export --instance prod --db mycompany
+```
+
+Import:
+
+- accepts a `.zip` (with filestore) or a `.dump` (pg_dump custom format, without
+  filestore);
+- refuses a backup from another Odoo major version, as `restore` does;
+- warns when the database uses Odoo Enterprise and the instance has no enterprise
+  addons;
+- names the database as inside the backup, unless you give `--db`;
+- replaces an existing database only with `--overwrite`, which loads into a temporary
+  database first, so a failed import never changes the original;
+- keeps the database identity (`database.uuid`), because an import is usually a move.
+  With `--neutralize` it becomes a test copy with a new identity.
+
+Export writes `<database>_<date>.zip` to `~/odoo-exports/` of the admin who ran
+`sudo`, ready for `scp`, and prints the command to download it. The file contains all
+the data, including password hashes: keep it private and delete it when done.
+
+### Web database manager, temporarily
+
+If you need Odoo's database manager in the browser, open it for your IP only:
+
+```bash
+sudo odoo-manage db-manager --instance prod --open            # 15 minutes
+sudo odoo-manage db-manager --instance prod --open --minutes 30 --ip 198.51.100.7
+sudo odoo-manage db-manager --instance prod --close
+```
+
+- Only your IP gets through. By default this is the IP of your SSH session. If the
+  browser gets **403 Forbidden**, it uses another address (often IPv6): pass that one
+  with `--ip`.
+- It closes by itself when the time is up, even after a reboot. If `list_db` was off,
+  it is switched on while the manager is open and off again afterwards.
+- It needs Nginx. Behind the Cloudflare lock it needs the real-IP configuration
+  (`sudo odoo-manage cf-refresh`).
+- Cloudflare stops uploads above 100 MB, so use `import` for large backups.
+- Without SSL the master password travels unencrypted. Use it only from a trusted
+  network.
+
+## Updates
+
+### Modules
+
+After you copy a new version of a module into `/<instance>/custom/addons`, update it:
+
+```bash
+sudo odoo-manage update-modules --instance prod --db mycompany --modules my_module
+sudo odoo-manage update-modules --instance prod --all --modules sale,stock
+sudo odoo-manage update-modules --instance prod --db mycompany --modules all
+```
+
+The steps, in order:
+
+1. Checks that every module is installed in the database. New modules are installed
+   from **Apps** (run **Update Apps List** first).
+2. Backs up each database (refuses to continue if a backup fails).
+3. Stops the service, so no user works on the database during the update.
+4. Runs Odoo with the instance's config file (`-c`), so custom addons are found.
+5. Starts the service and checks that Odoo answers.
+
+If Odoo fails during the update, or does not start afterwards, every database is
+restored from the backup taken in step 2 and the service is started again.
+
+Installing an app from **Apps** needs no update command. Update only the modules
+whose code changed; `all` takes much longer.
+
+### Odoo itself
+
+Odoo publishes fixes on the same version branch (for example `18.0`) almost every
+day. Check what is new:
+
+```bash
+sudo odoo-manage update-odoo --instance prod
+```
+
+This shows the installed and the available commit, their dates, and a GitHub link
+to the changes. It changes nothing. To apply:
+
+```bash
+sudo odoo-manage update-odoo --instance prod --yes
+```
+
+1. Backs up every database.
+2. Stops the service and moves the source to the new commit. If `requirements.txt`
+   changed, the Python packages are updated too.
+3. Runs `-u all` on every database.
+4. Starts the service and checks that Odoo answers.
+
+If a step fails, the source goes back to the previous commit, the databases are
+restored from the backups, and the service is started again.
+
+The update refuses to run if files in the Odoo source were changed by hand, because
+it would overwrite them. Keep your own modules in `/<instance>/custom/addons`. This
+is a minor update on the same version; moving to a new major version (17 → 18) is a
+migration and is not done here.
+
+Only the Odoo Community source (`/<instance>/<instance>-server`) is updated. Enterprise
+addons and your custom modules are updated by copying their new version, then
+`update-modules`.
+
+### During an update
+
+- Odoo is unavailable while the update runs (minutes for `all` on a large database).
+  Run it outside working hours.
+- Press **Ctrl+C** only if you must: the update stops and the same rollback runs.
+  Ctrl+C is ignored while the rollback itself runs.
+- Every update and rollback is written to `/var/log/odoo-manage.log`. The backups
+  taken before the update are kept in `/root/odoo-backups/<instance>/`.
 
 ## Backups
 
@@ -209,11 +357,27 @@ sudo odoo-manage security --instance prod
 The report checks:
 
 - config file permissions and master password strength;
-- whether the database manager is blocked;
+- whether the database manager is blocked, or temporarily open;
 - `dbfilter`;
 - whether the Odoo port is exposed;
 - whether the Nginx version is hidden, plus HTTPS and UFW;
 - the Cloudflare lock.
+
+Under **Server** it also checks the whole machine:
+
+| Check | Good |
+|---|---|
+| SSH login | keys only, passwords refused |
+| SSH root login | refused, or keys only |
+| fail2ban | running, with the `sshd` jail |
+| Security updates | automatic (`unattended-upgrades`) |
+| Cron upgrade/reboot | no cron job running `apt upgrade` or `reboot` |
+| Reboot needed | no updates waiting for a reboot |
+| Swap | present |
+| Timezone | shown for information |
+
+These checks only report; nothing is changed. How to fix each one:
+[Preparing a new server](server-preparation.md).
 
 | Command | Effect |
 |---|---|

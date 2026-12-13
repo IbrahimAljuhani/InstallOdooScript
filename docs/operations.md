@@ -78,7 +78,14 @@ sudo systemctl restart <instance>-server
 
 Then in Odoo: **Apps → Update Apps List**, search for the module and install it.
 
-Updating a module from the command line (stop the service first):
+After copying a new version of the module, update it with a backup and automatic
+rollback ([details](odoo-manage.md#updates)):
+
+```bash
+sudo odoo-manage update-modules --instance <instance> --db <database> --modules my_module
+```
+
+The same by hand (stop the service first, take a backup before):
 
 ```bash
 sudo systemctl stop <instance>-server

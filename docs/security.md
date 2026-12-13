@@ -28,10 +28,10 @@ does **not** protect against.
    against the release's `SHA256SUMS`:
 
    ```bash
-   git clone --branch 3.1.1 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+   git clone --branch 3.2.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
    cd InstallOdooScript
    sha256sum -c SHA256SUMS            # every line must say OK
-   git verify-tag 3.1.1               # if the tag is signed (shows "Good signature")
+   git verify-tag 3.2.0               # if the tag is signed (shows "Good signature")
    ```
 
 2. **Read the scripts.** They are plain Bash, with no compiled or obfuscated parts and
@@ -115,13 +115,14 @@ server, update it yourself first and review what will change.
 **Not protected (your responsibility):**
 
 - **Odoo updates.** The source stays at the commit cloned at installation. Odoo
-  publishes security fixes on each branch; update regularly (an update command is
-  planned).
+  publishes security fixes on each branch; check regularly with
+  `sudo odoo-manage update-odoo --instance <name>`
+  ([details](odoo-manage.md#odoo-itself)).
 - **Off-site backups.** `odoo-manage` backups are stored on the same server. Copy them
   elsewhere: a disk failure or a compromised server loses both.
 - **Weak user passwords, third-party modules and Odoo's own vulnerabilities.**
-- **The operating system.** Enable automatic security updates
-  (`sudo dpkg-reconfigure unattended-upgrades`).
+- **The operating system and SSH.** Automatic security updates, SSH keys, fail2ban
+  and swap: see [Preparing a new server](server-preparation.md).
 - **Brute force on the login page** beyond Odoo's built-in cooldown. Cloudflare rate
   limiting rules can add a layer.
 - **The master password** is stored in plain text in the instance config, which is
@@ -219,7 +220,10 @@ sudo odoo-manage dbfilter --instance prod --value '^mycompany$' # serve one data
 - For one database per domain, `^%d$` matches the domain's first label
   (`erp.example.com` → database `erp`).
 
-Create databases with `odoo-manage create-db` instead of the web manager.
+Create, copy, import and export databases with `odoo-manage` instead of the web
+manager. If you need the web manager, `odoo-manage db-manager --open` opens it for
+your IP only and closes it again automatically
+([details](odoo-manage.md#web-database-manager-temporarily)).
 
 ## Production checklist
 
@@ -237,10 +241,14 @@ Create databases with `odoo-manage create-db` instead of the web manager.
 [ ] Master password stored safely; installer output files deleted
 [ ] Automatic backups scheduled, and copied off the server
       sudo odoo-manage schedule --instance <name> --daily
-[ ] Automatic OS security updates
+[ ] Automatic OS security updates, and no daily "apt upgrade && reboot" cron job
       sudo dpkg-reconfigure unattended-upgrades
+[ ] SSH: keys only, no root login; fail2ban running; swap present
+      see server-preparation.md
 [ ] Firewall reviewed
       sudo ufw status verbose
 ```
 
-`sudo odoo-manage security --instance <name>` checks most of these in one report.
+`sudo odoo-manage security --instance <name>` checks most of these in one report:
+the instance first, then the server (SSH, fail2ban, updates, reboot, swap). The
+server checks only report; fix them with [Preparing a new server](server-preparation.md).

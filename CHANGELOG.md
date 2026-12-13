@@ -1,5 +1,57 @@
 # Changelog
 
+## 3.2.0 — 2026-12-13
+
+Updates, database tools and server checks in `odoo-manage`. Tested on Ubuntu 24.04
+with Odoo 18. `install_odoo.sh` and `delete_odoo.sh` only change their version number.
+
+Existing servers: copy the new `odoo_manage.sh` into place (see
+[odoo-manage → Installation](docs/odoo-manage.md#installation)). Instances need no
+change.
+
+### Added
+- **Safe updates in `odoo-manage`** (menu 5 and commands). They replace the usual
+  manual commands, which ran the update while the service was up, without `-c` and
+  without a backup.
+  - `update-modules --db NAME|--all --modules LIST|all`: backs up the database(s),
+    stops the service, updates with the instance's config file, starts the service
+    and checks that Odoo answers.
+  - `update-odoo`: shows the new commits of the Odoo branch and changes nothing.
+    With `--yes` it backs up every database, moves the source to the latest commit
+    (and the Python packages if `requirements.txt` changed), runs `-u all` and
+    starts the service again.
+  - On any failure the source goes back to the previous commit and the databases are
+    restored from the backups taken just before.
+- **Database tools in `odoo-manage`**, so Odoo's web database manager can stay blocked
+  (menu 3 and commands):
+  - `duplicate`: a copy of a database and its filestore while the original stays
+    online, optionally neutralized.
+  - `rename-db`: renames the database and its filestore and updates a `dbfilter`
+    that named it.
+  - `drop-db`: deletes a database and its filestore after typing its name, with a
+    backup first by default.
+  - `import`: loads an Odoo backup `.zip` (database manager / Odoo.sh) or a `.dump`.
+    It refuses another Odoo major version and warns about Enterprise databases on a
+    Community instance. With `--overwrite` it loads into a temporary database first.
+  - `export`: writes an Odoo `.zip` with filestore into the admin's home, ready to
+    download with `scp`.
+  - `db-manager --open`: opens `/web/database` for your IP only, for 5–120 minutes.
+    It closes automatically, also after a reboot.
+- **Server checks in `odoo-manage security`.** A new **Server** section reports SSH
+  password and root login, fail2ban, automatic security updates, cron jobs that
+  upgrade or reboot the server, pending reboots, swap and the time zone. It only
+  reports and never changes SSH settings.
+- **New guide [Preparing a new server](docs/server-preparation.md):** admin user, SSH
+  keys from Windows and Linux, turning off password and root login (and why the file
+  is named `00-`), fail2ban, automatic updates instead of a reboot cron job, time zone
+  and swap.
+
+### Fixed
+- A restore stopped by an error or Ctrl+C no longer leaves an incomplete temporary
+  database behind; it is removed automatically.
+- If the filestore cannot be unpacked during a restore (disk full), the restored
+  database is kept and a warning is shown, instead of stopping with the service down.
+
 ## 3.1.1 — 2026-12-13
 
 Bug fixes. Tested on Ubuntu 24.04 with Odoo 18, 19 and 20.

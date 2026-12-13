@@ -3,7 +3,7 @@
 [![Ubuntu 22.04 | 24.04](https://img.shields.io/badge/Ubuntu-22.04%20|%2024.04-333333?logo=ubuntu)](https://ubuntu.com/)
 [![Odoo 17–20](https://img.shields.io/badge/Odoo-17.0%20|%2018.0%20|%2019.0%20|%2020.0-00A09D?logo=odoo)](https://www.odoo.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-3.1.1-blueviolet)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.2.0-blueviolet)](CHANGELOG.md)
 
 Bash toolkit to **install, manage and safely remove multiple isolated Odoo Community
 instances** on one Ubuntu server — with Nginx, Let's Encrypt, a Cloudflare-only
@@ -23,8 +23,10 @@ firewall, workers, wkhtmltopdf and OCA `queue_job`.
   the server's real IP stays hidden.
 - **Workers (prefork)** sized automatically from CPU and RAM.
 - **wkhtmltopdf** (the PDF engine Odoo needs) and optional **OCA `queue_job`**.
-- **`odoo-manage`**: a menu-driven manager for health checks, databases, backups,
-  restore, scheduled backups and security settings.
+- **`odoo-manage`**: a menu-driven manager for health checks, databases (copy,
+  rename, import and export Odoo `.zip` backups), backups, restore, scheduled
+  backups, safe updates of modules and Odoo with automatic rollback, and security
+  checks of the instance and the server.
 - **Safe deletion** with backup, or `--keep-db` to reinstall without losing data.
 
 ## Requirements
@@ -43,7 +45,7 @@ firewall, workers, wkhtmltopdf and OCA `queue_job`.
 ### 1. Download
 
 ```bash
-git clone --branch 3.1.1 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+git clone --branch 3.2.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
 cd InstallOdooScript
 sha256sum -c SHA256SUMS        # every line must say OK
 chmod +x *.sh
@@ -90,8 +92,11 @@ default `admin/admin` password with a random one that it prints and saves.
 sudo odoo-manage
 ```
 
-The menu offers health checks, service control, databases, backup and restore, and
-security settings.
+The menu offers health checks, service control, databases, backup and restore,
+module and Odoo updates, and security settings.
+
+New server? Prepare it first (SSH keys, fail2ban, automatic updates, swap):
+[docs/server-preparation.md](docs/server-preparation.md).
 
 > **Using Cloudflare?** Keep the DNS record **DNS only (grey cloud)** during
 > installation, turn the **orange cloud ON** right after, and set SSL/TLS mode to
@@ -123,9 +128,10 @@ These scripts run as root, so they are written to be checked, not just trusted:
 
 | Guide | Contents |
 |---|---|
+| [Preparing a new server](docs/server-preparation.md) | Before installing: admin user, SSH keys, fail2ban, automatic updates, swap |
 | [Installation](docs/installation.md) | All options, the wizard, workers, versions, dry-run |
 | [Cloudflare & SSL](docs/cloudflare-ssl.md) | Cloudflare lock, the install workflow, certificates, renewal |
-| [odoo-manage](docs/odoo-manage.md) | Menu and commands: databases, backup, restore, schedules, security |
+| [odoo-manage](docs/odoo-manage.md) | Menu and commands: databases, import/export, updates, backup, restore, schedules, security |
 | [Deleting instances](docs/deleting.md) | `delete_odoo.sh`, backups, `--keep-db`, what is removed |
 | [Security](docs/security.md) | What changes on your server, downloads and their verification, limits, hardening, production checklist |
 | [queue_job & PDF reports](docs/features.md) | Background jobs, wkhtmltopdf and unstyled PDFs |
