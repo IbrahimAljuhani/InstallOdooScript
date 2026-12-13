@@ -109,8 +109,9 @@ sudo certbot certificates
 
 `odoo-manage status` shows how many days the certificate has left.
 
-> `delete_odoo.sh` does not remove the certificate. If a domain is no longer used,
-> remove it with `sudo certbot delete --cert-name erp.example.com`.
+> `delete_odoo.sh` deletes the instance's certificate, except with `--keep-db` (a
+> reinstall uses it again) or when another site uses it. To remove a certificate
+> yourself: `sudo certbot delete --cert-name erp.example.com`.
 
 ## Keeping Cloudflare's IP ranges up to date
 

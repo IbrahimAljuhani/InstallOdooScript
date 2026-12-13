@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Instance Deletion Script
 # Author: Ibrahim Aljuhani
-# Compatible with: install_odoo.sh v3.1.0
+# Compatible with: install_odoo.sh v3.1.1
 # Features: Safe detection, Dry-run, Non-interactive, Backup, Full cleanup
 ################################################################################
 set -euo pipefail
@@ -55,12 +55,28 @@ box_row() {     # box_row <label> <value> [value colour]
     if (( ${#val} > max )); then val="${val:0:$((max - 3))}..."; fi
     printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : ${vc}%-${max}s${NC}${BOX_C}║${NC}\n" "$label" "$val"
 }
+box_line() {    # box_line <text>
+    local text="$1" max=$(( BOX_W - 2 ))
+    if (( ${#text} > max )); then text="${text:0:$((max - 3))}..."; fi
+    printf "${BOX_C}║${NC}  %-${max}s${BOX_C}║${NC}\n" "$text"
+}
+
+# Real (Let's Encrypt) certificate of an instance's Nginx site, or "".
+# Every site has a 443 block with the installer's self-signed placeholder
+# (/etc/nginx/ssl/dummy.crt) until certbot replaces it — that is not SSL.
+site_cert() {
+    local site="/etc/nginx/sites-available/$1" c
+    [ -f "$site" ] || return 0
+    c=$(grep -m1 -E '^[[:space:]]*ssl_certificate[[:space:]]' "$site" | awk '{print $2}' | tr -d ';' || true)
+    [[ "$c" == /etc/nginx/ssl/dummy.crt ]] && c=""
+    echo "$c"
+}
 
 print_banner() {
     echo ""
     box_top
     box_title "Odoo Instance Deletion Tool"
-    box_title "Version 3.1.0"
+    box_title "Version 3.1.1"
     box_bottom
     echo ""
 }
@@ -121,7 +137,7 @@ show_help() {
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Instance Detection
-#  Validates all artifacts created by install_odoo.sh v3.1.0
+#  Validates all artifacts created by install_odoo.sh v3.1.1
 # ─────────────────────────────────────────────────────────────────────────────
 is_odoo_instance() {
     local user="$1"
@@ -222,8 +238,7 @@ show_instance_info() {
         has_nginx="Yes"
         nginx_domain=$(grep "server_name" "/etc/nginx/sites-available/${user}" 2>/dev/null \
                        | awk '{print $2}' | tr -d ';' | head -1 || echo "N/A")
-        grep -q "ssl_certificate" "/etc/nginx/sites-available/${user}" 2>/dev/null \
-            && has_ssl="Yes"
+        [[ -n "$(site_cert "$user")" ]] && has_ssl="Yes"
     fi
 
     # Check manifest files
@@ -273,11 +288,27 @@ backup_instance() {
     print_step "Creating backup at: $backup_path"
     sudo mkdir -p "$backup_path"
 
-    # Home directory
+    # Home directory — data only. The Odoo source, the Python venv and the pip
+    # cache are re-created by install_odoo.sh (often 1–2 GB that would make the
+    # backup slow and large); their version is recorded in source.txt instead.
     if [ -d "/$user" ]; then
-        print_step "Compressing home directory..."
-        if sudo tar -czf "$backup_path/home.tar.gz" "/$user" 2>/dev/null; then
-            report "✓ Home directory (source, venv, filestore) backed up → $backup_path/home.tar.gz"
+        local src="/$user/${user}-server"
+        if [ -d "$src/.git" ]; then
+            # The repository belongs to the instance user; as root, git refuses
+            # it ("dubious ownership") unless the directory is marked safe.
+            local g=(git -c "safe.directory=$src" -C "$src")
+            {
+                echo "odoo_branch=$("${g[@]}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
+                echo "odoo_commit=$("${g[@]}" rev-parse HEAD 2>/dev/null || echo '?')"
+                echo "note=Source, venv and pip cache are not in home.tar.gz; reinstall with install_odoo.sh."
+            } | sudo tee "$backup_path/source.txt" > /dev/null
+        fi
+        print_step "Compressing home directory (filestore, custom addons — without source and venv)..."
+        if sudo tar -czf "$backup_path/home.tar.gz" -C / --anchored \
+                --exclude="$user/${user}-server" --exclude="$user/venv" --exclude="$user/.cache" \
+                "$user" 2>/dev/null; then
+            report "✓ Home directory (filestore, custom addons) backed up → $backup_path/home.tar.gz"
+            report "  Odoo source and venv not included — version recorded in source.txt"
         else
             report "✖ Home directory backup FAILED"
             print_warn "Home directory backup failed."
@@ -494,15 +525,46 @@ step_remove_nginx() {
         return
     fi
 
+    # Let's Encrypt certificate (/etc/letsencrypt/live/<name>/fullchain.pem).
+    # Kept with --keep-db (a reinstall will use it again — Let's Encrypt limits
+    # how often the same certificate can be issued) or when another site uses it.
+    local cert cert_name=""
+    cert=$(site_cert "$OE_USER")
+    if [[ "$cert" == /etc/letsencrypt/live/*/* ]]; then
+        cert_name=$(basename "$(dirname "$cert")")
+        if $KEEP_DB; then
+            report "• SSL certificate '$cert_name' kept (--keep-db: reinstall will reuse it)"
+            cert_name=""
+        elif grep -lsF "/etc/letsencrypt/live/$cert_name/" /etc/nginx/sites-available/* 2>/dev/null \
+                | grep -vxF "/etc/nginx/sites-available/$OE_USER" | grep -q .; then
+            report "• SSL certificate '$cert_name' kept (used by another site)"
+            cert_name=""
+        fi
+    fi
+
     if $DRY_RUN; then
         print_info "[DRY RUN] Would remove Nginx config for '$OE_USER'"
         report "[DRY RUN] Remove Nginx site config"
+        if [[ -n "$cert_name" ]]; then
+            print_info "[DRY RUN] Would delete SSL certificate: $cert_name"
+            report "[DRY RUN] Delete SSL certificate '$cert_name' (certbot delete)"
+        fi
         return
     fi
 
     sudo rm -f "/etc/nginx/sites-available/$OE_USER"
     sudo rm -f "/etc/nginx/sites-enabled/$OE_USER"
     report "✓ Nginx site config removed"
+
+    if [[ -n "$cert_name" ]] && command -v certbot &>/dev/null; then
+        if sudo certbot delete --cert-name "$cert_name" --non-interactive >/dev/null 2>&1; then
+            report "✓ SSL certificate '$cert_name' deleted"
+            print_info "SSL certificate '$cert_name' deleted."
+        else
+            report "⚠ Could not delete SSL certificate '$cert_name' — run: sudo certbot delete --cert-name $cert_name"
+            print_warn "Could not delete SSL certificate '$cert_name'."
+        fi
+    fi
 
     if command -v nginx &>/dev/null; then
         if sudo nginx -t >/dev/null 2>&1; then
@@ -659,9 +721,9 @@ main() {
     print_banner
 
     if $DRY_RUN; then
-        echo -e "${YELLOW}  ┌─────────────────────────────────────────────────────────┐${NC}"
-        echo -e "${YELLOW}  │  🔍  DRY-RUN MODE — No changes will be made             │${NC}"
-        echo -e "${YELLOW}  └─────────────────────────────────────────────────────────┘${NC}"
+        BOX_C="$YELLOW"
+        box_top; box_title "DRY-RUN MODE - no changes will be made" "🔍"; box_bottom
+        BOX_C="$ACCENT"
         echo ""
     fi
 
@@ -737,18 +799,25 @@ EOF
 
     # ── Confirmation ────────────────────────────────────────────────────────
     if ! $FORCE && ! $DRY_RUN; then
-        echo -e "${RED}"
-        echo "  ┌─────────────────────────────────────────────────────────┐"
-        echo "  │  ⚠  WARNING — THIS ACTION IS IRREVERSIBLE!              │"
-        echo "  │                                                         │"
-        echo "  │  The following will be PERMANENTLY deleted:             │"
-        echo "  │    • Odoo source code and custom addons                 │"
-        echo "  │    • Config file and systemd service                    │"
-        echo "  │    • PostgreSQL database and user                       │"
-        echo "  │    • Nginx config and static cache                      │"
-        echo "  │    • Log files and manifest JSON files                  │"
-        echo "  └─────────────────────────────────────────────────────────┘"
-        echo -e "${NC}"
+        echo ""
+        BOX_C="$RED"
+        box_top
+        box_title "WARNING - THIS ACTION IS IRREVERSIBLE"
+        box_mid
+        box_line "The following will be PERMANENTLY deleted:"
+        box_line "  - Odoo source code and custom addons"
+        box_line "  - Config file and systemd service"
+        if $KEEP_DB; then
+            box_line "  (PostgreSQL databases, filestore and SSL certificate are KEPT)"
+        else
+            box_line "  - PostgreSQL databases, role and filestore"
+            box_line "  - SSL certificate, unless another site uses it"
+        fi
+        box_line "  - Nginx config and static cache"
+        box_line "  - Log files and manifest JSON files"
+        box_bottom
+        BOX_C="$ACCENT"
+        echo ""
         read -rp "  Type the instance name '${OE_USER}' to confirm: " CONFIRM
         if [ "$CONFIRM" != "$OE_USER" ]; then
             print_error "Confirmation did not match. Aborting."

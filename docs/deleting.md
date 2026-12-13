@@ -71,12 +71,12 @@ installation as unfinished until its last step (`/root/odoo-installs/.installing
 | Logs | `/var/log/<instance>` and `/etc/logrotate.d/<instance>-odoo` removed |
 | PostgreSQL | **Every database owned by the instance role** dropped, then the role (skipped with `--keep-db`) |
 | Nginx | Site config removed, Nginx reloaded; static cache `/var/cache/nginx/odoo_static_<instance>` removed |
+| SSL certificate | The site's Let's Encrypt certificate deleted (`certbot delete`), unless `--keep-db` is used or another site uses the same certificate |
 | WebSocket map | `/etc/nginx/conf.d/ws_upgrade_map.conf` removed only with the last instance |
 | Manifests | `/root/odoo-installs/<instance>_*_manifest.json` removed |
 
 **Not removed:**
 
-- the Let's Encrypt certificate (`sudo certbot delete --cert-name <domain>`);
 - the server-wide Cloudflare firewall rules;
 - backups in `/root/odoo-backups/`;
 - the entries in `/root/odoo-secrets.txt`.
@@ -89,7 +89,8 @@ Every deletion is appended to `/root/odoo-deletion-log.txt`.
 
 | File | Content |
 |---|---|
-| `home.tar.gz` | `/<instance>`: source, venv, custom addons and the **filestore** |
+| `home.tar.gz` | `/<instance>` without the Odoo source, the venv and the pip cache: the **filestore** and **custom addons** |
+| `source.txt` | Odoo branch and commit of the deleted source (the source itself is re-created by `install_odoo.sh`) |
 | `db_<database>.dump` | One `pg_dump -Fc` per database owned by the instance |
 | `<instance>-server.conf` | Odoo config (includes the master password) |
 | `<instance>-server.service` | systemd unit |
@@ -108,6 +109,8 @@ sudo ./install_odoo.sh --non-interactive --instance prod --version 18.0 --port 8
 
 - The PostgreSQL role and all its databases stay.
 - The filestore is moved to `/root/odoo-kept-filestore/<instance>`.
+- The SSL certificate stays, so the reinstall uses it again (Let's Encrypt limits how
+  often the same certificate can be issued).
 - Reinstalling with the **same name** moves the filestore back automatically and fixes
   its ownership.
 
@@ -129,6 +132,10 @@ sudo -u postgres pg_restore --no-owner --no-privileges --role=prod -d mycompany 
 sudo mkdir -p /prod/.local/share/Odoo/filestore
 sudo tar -xzf "$B/home.tar.gz" -C / prod/.local/share/Odoo/filestore/mycompany
 sudo chown -R prod:prod /prod/.local/share/Odoo
+
+# Custom addons, if you had any:
+sudo tar -xzf "$B/home.tar.gz" -C / prod/custom/addons
+sudo chown -R prod:prod /prod/custom
 
 sudo systemctl start prod-server
 ```

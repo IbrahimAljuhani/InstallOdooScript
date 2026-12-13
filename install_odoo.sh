@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Multi-Instance Installation Script
 # Author: Ibrahim Aljuhani
-# Version: 3.1.0
+# Version: 3.1.1
 # Supports: Ubuntu 22.04+
 # Architecture: Configuration-First Pattern (Gather → Validate → Execute)
 # Modes: Interactive | Non-Interactive | Dry-Run
@@ -29,11 +29,37 @@ else
 fi
 CYAN="$ACCENT"; BLUE="$ACCENT"; PURPLE="$ACCENT"
 
-trap 'echo -e "${RED}[FATAL]${NC} Script aborted unexpectedly at line $LINENO — check the output above." >&2' ERR
+# Ctrl+C / kill: say so plainly. Without this, an interrupted command (e.g. the
+# git clone) looked like a real failure ("branch may not exist", "[FATAL] …").
+INTERRUPTED=false
+CURRENT_STEP="configuration (nothing was installed)"
+on_interrupt() {
+    INTERRUPTED=true
+    trap - INT TERM
+    echo "" >&2
+    echo -e "${YELLOW}[⚠ WARN ]${NC} Installation interrupted (Ctrl+C) during: ${CURRENT_STEP}." >&2
+    exit 130
+}
+trap on_interrupt INT TERM
+on_err() {
+    $INTERRUPTED && return 0
+    # 130/143: a command run through sudo was stopped by Ctrl+C / kill (see print_error).
+    if (( $1 == 130 || $1 == 143 )); then on_interrupt; fi
+    echo -e "${RED}[FATAL]${NC} Script aborted unexpectedly at line $2 — check the output above." >&2
+}
+trap 'on_err $? $LINENO' ERR
 
 print_info()      { echo -e "${GREEN}[✔ DONE ]${NC} $1"; }
 print_warn()      { echo -e "${YELLOW}[⚠ WARN ]${NC} $1"; }
-print_error()     { echo -e "${RED}[✖ ERROR]${NC} $1"; exit 1; }
+# `cmd || print_error "…"`: $? on entry is cmd's exit status. 130/143 means the
+# command was stopped by Ctrl+C / kill. Commands run through sudo exit with that
+# status instead of dying from the signal, so bash never runs the INT trap for
+# them — report the interruption here instead of a misleading error.
+print_error()     {
+    local rc=$?
+    if (( rc == 130 || rc == 143 )) || $INTERRUPTED; then on_interrupt; fi
+    echo -e "${RED}[✖ ERROR]${NC} $1"; exit 1
+}
 print_step()      { echo -e "${CYAN}[  ==>  ]${NC} $1"; }
 print_danger()    { echo -e "${RED}[🔥 WARN ]${NC} $1"; }
 print_security()  { echo -e "${PURPLE}[🔒 SEC  ]${NC} $1"; }
@@ -70,7 +96,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Multi-Instance Installer"
-    box_title "Version 3.1.0"
+    box_title "Version 3.1.1"
     box_bottom
     echo ""
 }
@@ -321,31 +347,90 @@ resolve_cloudflare_lock() {
 #   no Nginx → 0 (threaded): in prefork mode /websocket must be routed to
 #              gevent_port by a reverse proxy, otherwise live features break.
 resolve_workers() {
+    local manual=false others share
+    others=$(grep -lE '^(gevent_port|longpolling_port)' /etc/*-server.conf 2>/dev/null \
+             | grep -vxF "/etc/${OE_USER}-server.conf" | wc -l || true)
+    [[ "$others" =~ ^[0-9]+$ ]] || others=0
+    share=$(( others + 1 ))
+
     if [[ "$OE_WORKERS" != "auto" ]]; then
         [[ "$OE_WORKERS" =~ ^[0-9]+$ ]] || print_error "Invalid --workers: '$OE_WORKERS' (use auto, 0 or a positive number)."
         if (( OE_WORKERS > 0 )) && ! [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
             print_warn "--workers $OE_WORKERS without Nginx: /websocket cannot be routed to the"
             print_warn "gevent port, so live features (chat, notifications, POS) will not work."
         fi
-        return 0
-    fi
-    if ! [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
+        manual=true
+    elif ! [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
         OE_WORKERS=0
-        return 0
+    else
+        local cpu ram_mb by_cpu by_ram
+        cpu=$(nproc 2>/dev/null || echo 1)
+        ram_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
+        by_cpu=$(( (2 * cpu + 1) / share ))
+        by_ram=$(( (ram_mb - 1024) / 350 / share ))
+        OE_WORKERS=$(( by_cpu < by_ram ? by_cpu : by_ram ))
+        # One worker in prefork is worse than threaded mode — fall back to 0.
+        if (( OE_WORKERS < 2 )); then OE_WORKERS=0; fi
+    fi
+    size_db_pool "$manual" "$share"
+}
+
+# clamp <value> <min> <max>
+clamp() {
+    local v=$1
+    if (( v < $2 )); then v=$2; fi
+    if (( v > $3 )); then v=$3; fi
+    echo "$v"
+}
+
+# PostgreSQL connection budget. Every Odoo process keeps its own pool of up to
+# db_maxconn connections, and all instances share one PostgreSQL whose
+# max_connections is 100 by default. Without a budget, a large server
+# (e.g. 33 workers × db_maxconn 16) could open far more connections than
+# PostgreSQL accepts and fail with "too many connections" under load.
+#   budget per instance = (max_connections − 15 reserved) / instances
+#   prefork : gevent pool = budget/4 (8–32); each worker and the cron worker
+#             get the rest, 4–16 each (a worker serves one request at a time;
+#             the pool closes idle connections when it is full).
+#             Auto mode lowers the worker count until this fits.
+#   threaded: one process, db_maxconn = budget (16–64; Odoo default 64).
+PG_MAX_CONN=100
+DB_MAXCONN=64
+DB_MAXCONN_GEVENT=0
+DB_CONN_TOTAL=0
+size_db_pool() {
+    local manual=$1 share=$2 budget v maxw
+    if command -v psql >/dev/null 2>&1 && systemctl is-active --quiet postgresql 2>/dev/null; then
+        v=$(timeout 5 sudo -u postgres psql -tAc 'SHOW max_connections' 2>/dev/null || true)
+        if [[ "$v" =~ ^[0-9]+$ ]]; then PG_MAX_CONN=$v; fi
+    fi
+    budget=$(( (PG_MAX_CONN - 15) / share ))
+    if (( budget < 16 )); then budget=16; fi
+
+    if (( OE_WORKERS > 0 )); then
+        DB_MAXCONN_GEVENT=$(clamp $(( budget / 4 )) 8 32)
+        if ! $manual; then
+            maxw=$(( (budget - DB_MAXCONN_GEVENT) / 4 - 1 ))
+            if (( OE_WORKERS > maxw )); then
+                if (( maxw < 2 )); then maxw=0; fi
+                print_info "Workers limited to $maxw (PostgreSQL max_connections = $PG_MAX_CONN, shared by $share instance(s))."
+                OE_WORKERS=$maxw
+            fi
+        fi
     fi
 
-    local cpu ram_mb others share by_cpu by_ram
-    cpu=$(nproc 2>/dev/null || echo 1)
-    ram_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
-    others=$(grep -lE '^(gevent_port|longpolling_port)' /etc/*-server.conf 2>/dev/null \
-             | grep -vxF "/etc/${OE_USER}-server.conf" | wc -l || true)
-    [[ "$others" =~ ^[0-9]+$ ]] || others=0
-    share=$(( others + 1 ))
-    by_cpu=$(( (2 * cpu + 1) / share ))
-    by_ram=$(( (ram_mb - 1024) / 350 / share ))
-    OE_WORKERS=$(( by_cpu < by_ram ? by_cpu : by_ram ))
-    # One worker in prefork is worse than threaded mode — fall back to 0.
-    (( OE_WORKERS < 2 )) && OE_WORKERS=0
+    if (( OE_WORKERS > 0 )); then
+        DB_MAXCONN=$(clamp $(( (budget - DB_MAXCONN_GEVENT) / (OE_WORKERS + 1) )) 4 16)
+        DB_CONN_TOTAL=$(( (OE_WORKERS + 1) * DB_MAXCONN + DB_MAXCONN_GEVENT ))
+        if $manual && (( DB_CONN_TOTAL > budget )); then
+            print_warn "--workers $OE_WORKERS may open up to $DB_CONN_TOTAL PostgreSQL connections;"
+            print_warn "this instance's share of max_connections ($PG_MAX_CONN) is about $budget."
+        fi
+    else
+        DB_MAXCONN_GEVENT=0
+        DB_MAXCONN=$(clamp "$budget" 16 64)
+        DB_CONN_TOTAL=$DB_MAXCONN
+    fi
     return 0
 }
 
@@ -759,6 +844,7 @@ validate_configuration() {
     box_row "Python"         "$(get_python_version)"
     local _wrk_disp="0 (threaded mode)"; (( OE_WORKERS > 0 )) && _wrk_disp="$OE_WORKERS (+1 cron, +gevent)"
     box_row "Workers"        "$_wrk_disp"
+    box_row "DB Connections" "up to $DB_CONN_TOTAL (PostgreSQL max $PG_MAX_CONN)"
     local _nginx_disp="No"; [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]] && _nginx_disp="Yes"
     box_row "Nginx"          "$_nginx_disp"
     if [[ "$NGINX_CHOICE" =~ ^(y|yes)$ ]]; then
@@ -798,6 +884,7 @@ validate_configuration() {
 execute_step() {
     local name="$1"
     local func="$2"
+    CURRENT_STEP="$name"
     print_step "$name"
     if $DRY_RUN; then
         print_info "[DRY RUN] Would execute: $func"
@@ -1015,9 +1102,14 @@ step_clone_odoo() {
     if [ -d "$OE_HOME_EXT" ]; then
         print_warn "Odoo source directory exists. Skipping clone."
     else
+        local rc=0
         sudo -u "$OE_USER" git clone --depth 1 --branch "$OE_VERSION" \
-            https://github.com/odoo/odoo "$OE_HOME_EXT" \
-            || print_error "Failed to clone Odoo $OE_VERSION. The branch may not exist yet."
+            https://github.com/odoo/odoo "$OE_HOME_EXT" || rc=$?
+        if (( rc != 0 )); then
+            sudo rm -rf "$OE_HOME_EXT"   # a partial clone would be skipped on the next run
+            if (( rc == 130 || rc == 143 )) || $INTERRUPTED; then on_interrupt; fi
+            print_error "Failed to clone Odoo $OE_VERSION from GitHub (exit $rc) — check the network; the output above shows the reason."
+        fi
         print_info "Odoo $OE_VERSION cloned."
     fi
 }
@@ -1187,18 +1279,22 @@ EOF
         #    reach 15 GB and trigger the kernel OOM killer. Odoo's documented
         #    values: a worker above 600 MB is recycled after its request; one
         #    above 1.6 GB is stopped at once.
-        #  • DB pool: db_maxconn defaults to 64 PER process; (workers + cron +
-        #    gevent) × 64 is far above PostgreSQL's max_connections = 100. A
-        #    worker serves one request at a time — 16 is plenty.
+        #  • DB pool: sized by size_db_pool so that all processes of all
+        #    instances stay within PostgreSQL's max_connections.
         sudo tee -a "$CONFIG_FILE" > /dev/null <<EOF
 max_cron_threads   = 1
 limit_time_cpu     = 600
 limit_time_real    = 1200
 limit_memory_soft  = 629145600
 limit_memory_hard  = 1677721600
-db_maxconn         = 16
+db_maxconn         = ${DB_MAXCONN}
+db_maxconn_gevent  = ${DB_MAXCONN_GEVENT}
 EOF
-        print_info "Prefork mode: workers = ${OE_WORKERS}, max_cron_threads = 1, memory 600 MB soft / 1.6 GB hard, db_maxconn = 16."
+        print_info "Prefork mode: workers = ${OE_WORKERS}, max_cron_threads = 1, memory 600 MB soft / 1.6 GB hard."
+        print_info "DB pool: db_maxconn = ${DB_MAXCONN}, db_maxconn_gevent = ${DB_MAXCONN_GEVENT} (up to ${DB_CONN_TOTAL} of ${PG_MAX_CONN} connections)."
+    else
+        echo "db_maxconn         = ${DB_MAXCONN}" | sudo tee -a "$CONFIG_FILE" > /dev/null
+        print_info "Threaded mode: db_maxconn = ${DB_MAXCONN} (PostgreSQL max_connections = ${PG_MAX_CONN})."
     fi
 
     if [[ "$INSTALL_QUEUE_JOB" == "True" ]]; then
@@ -1778,7 +1874,7 @@ step_generate_manifest() {
   "workers":          $OE_WORKERS,
   "cloudflare_lock":  $CLOUDFLARE_LOCK,
   "wkhtmltopdf":      $( [[ "$INSTALL_WKHTMLTOPDF" == "True" ]] && echo true || echo false ),
-  "script_version":   "3.1.0",
+  "script_version":   "3.1.1",
   "nginx_enabled":    $NGINX_EN,
   "domain":           "$NGINX_DOMAIN",
   "ssl_enabled":      $SSL_EN,
@@ -1995,6 +2091,20 @@ main() {
     fi
 
     parse_arguments "$@"
+
+    # One installation at a time: two runs would fight over apt, ports and the
+    # worker/connection budget. The lock is released automatically on exit.
+    if ! $DRY_RUN; then
+        # /run (root-only), not the world-writable /run/lock: there any local user
+        # could create this file first and block every installation.
+        local lock=/run/odoo-install.lock other
+        exec 9>>"$lock"
+        if ! flock -n 9; then
+            other=$(cat "$lock" 2>/dev/null || true)
+            print_error "Another installation is already running${other:+ ($other)}. Wait for it to finish."
+        fi
+        echo "PID $$, started $(date '+%H:%M:%S')" > "$lock"
+    fi
 
     if [[ "$CONFIG_MODE" == "interactive" ]]; then
         gather_inputs

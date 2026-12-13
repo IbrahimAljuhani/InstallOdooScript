@@ -1,5 +1,51 @@
 # Changelog
 
+## 3.1.1 — 2026-12-13
+
+Bug fixes. Tested on Ubuntu 24.04 with Odoo 18, 19 and 20.
+
+**Existing instances are not changed.** An instance installed with 3.1.0 keeps
+`db_maxconn = 16`. On a large server (many workers) either reinstall it
+(`delete_odoo.sh --keep-db`, then `install_odoo.sh` with the same name) or edit
+`/etc/<instance>-server.conf` so that `(workers + 1) × db_maxconn + db_maxconn_gevent`
+stays below PostgreSQL's `max_connections − 15` (100 − 15 = 85 by default), for
+example `db_maxconn = 4` and `db_maxconn_gevent = 16` with up to 16 workers, then
+restart the service. See [Database connections](docs/installation.md#database-connections).
+
+### Fixed
+- **PostgreSQL connections on large servers.** Each worker could keep up to 16
+  connections, so a 16-CPU server (33 workers) could ask for about 560 connections
+  while PostgreSQL accepts 100, and fail with "too many connections" under load.
+  The installer now gives each instance a share of `max_connections` (minus 15 kept
+  free) and sets `db_maxconn` (4–16) and `db_maxconn_gevent` (8–32) to fit it.
+  In `auto` mode the worker count is lowered when needed (at most 15 for one
+  instance with PostgreSQL's default). Threaded mode also gets a `db_maxconn`.
+  The summary shows the result as **DB Connections**.
+  Tested with 200 requests (50 at a time): all succeeded, with 14 connections in use.
+- `odoo-manage` mistook the installer's self-signed placeholder certificate (present
+  on every Nginx site until Let's Encrypt replaces it) for real SSL: `create-db`
+  printed an `https://` link and `status` showed "HTTPS enabled" and a certificate
+  expiry date on instances without SSL. Only a real certificate counts now.
+  `delete_odoo.sh` showed "SSL Enabled: Yes" for the same reason.
+- Ctrl+C during the installation printed misleading errors ("Failed to clone Odoo —
+  the branch may not exist", "[FATAL] Script aborted unexpectedly"). It now says
+  **Installation interrupted (Ctrl+C) during: <step>**. A failed clone no longer
+  leaves a partial source folder that the next run would skip.
+- Two installations started at the same time could fight over apt, ports and the
+  connection budget. A second run now stops with "Another installation is already
+  running".
+
+### Changed
+- `delete_odoo.sh --backup` no longer archives the Odoo source, the Python venv and
+  the pip cache (often 1–2 GB that `install_odoo.sh` re-creates). `home.tar.gz` now
+  holds the filestore and custom addons; the Odoo branch and commit are recorded in
+  `source.txt`.
+- `delete_odoo.sh` deletes the instance's Let's Encrypt certificate (`certbot
+  delete`). It is kept with `--keep-db`, because a reinstall uses it again, and when
+  another site uses the same certificate.
+- The DRY-RUN and WARNING boxes of `delete_odoo.sh` use the same aligned frames as the
+  rest; the warning now says what `--keep-db` keeps.
+
 ## 3.1.0 — 2026-12-09
 
 ### Added

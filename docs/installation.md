@@ -118,6 +118,10 @@ How `auto` works:
 
 - By CPU: `2 × CPU + 1`. By RAM: about 350 MB per worker after reserving 1 GB.
   The lower of the two is used, divided by the number of Odoo instances on the server.
+- PostgreSQL connections: all instances share one PostgreSQL (`max_connections`,
+  100 by default; 15 are kept free for maintenance and backups). Workers are lowered
+  if needed so that every process fits — at most 15 workers for one instance with
+  the default setting. See [Database connections](#database-connections) below.
 - Fewer than 2 workers → threaded mode (`0`).
 - Without Nginx → always `0`. In prefork mode `/websocket` must be routed to the
   gevent port, which only Nginx does.
@@ -130,13 +134,36 @@ With workers the config also gets:
 | `limit_time_cpu` / `limit_time_real` | `600` / `1200` s | Odoo's 60/120 s kill large PDF reports and imports |
 | `limit_memory_soft` | `629145600` (600 MB) | A worker above it is recycled after its request |
 | `limit_memory_hard` | `1677721600` (1.6 GB) | A worker above it is stopped at once. Odoo's defaults (2 GB / 2.5 GB per worker) could exhaust the server's RAM |
-| `db_maxconn` | `16` | Connections per process. Odoo's default of 64 × every process exceeds PostgreSQL's `max_connections = 100` |
+| `db_maxconn` | `4`–`16` | Connections per worker process — see below |
+| `db_maxconn_gevent` | `8`–`32` | Connections for the gevent (live chat / WebSocket) process |
 
 Raise the memory limits if very large reports or imports are stopped with a memory
 error in the log.
 
-Example: 6 CPUs and 12 GB RAM with one instance → 6 workers (plus 1 cron worker and the
-gevent process).
+Example: 6 CPUs and 12 GB RAM with one instance → 13 workers (plus 1 cron worker and the
+gevent process), `db_maxconn = 4`, `db_maxconn_gevent = 21`: up to 77 connections.
+
+### Database connections
+
+Every Odoo process keeps its own pool of up to `db_maxconn` connections. Odoo's default
+is 64 per process, so 10 workers could ask for 700 connections while PostgreSQL accepts
+100. The installer gives each instance an equal share of `max_connections − 15`:
+
+| Mode | Setting |
+|---|---|
+| Workers | `db_maxconn_gevent` = a quarter of the share (8–32); every worker and the cron worker split the rest (4–16 each) |
+| Threaded (`0`) | `db_maxconn` = the share (16–64) |
+
+The summary shows the result as **DB Connections: up to N (PostgreSQL max M)**.
+A worker serves one request at a time, so 4 connections are enough; the pool closes
+idle connections when it is full.
+
+If you raised `max_connections` in PostgreSQL before installing, the installer uses
+the higher value. With `--workers N` the count is not changed, but you get a warning
+when it does not fit.
+
+Instances installed earlier keep their settings: installing a new instance does not
+resize the old ones.
 
 ## Dry-run
 
@@ -175,8 +202,9 @@ Details: [deleting.md](deleting.md#keeping-the-databases---keep-db).
 
 ## If an installation fails
 
-An installation that stops halfway (network error, failed package) is marked as
-unfinished. Clean it up, then install again:
+An installation that stops halfway (network error, failed package, Ctrl+C) is marked as
+unfinished. If you press Ctrl+C, the installer says so and names the step it was on.
+Clean it up, then install again:
 
 ```bash
 sudo ./delete_odoo.sh --instance prod
@@ -186,6 +214,10 @@ The interactive installer also offers **Clean it up and install again** when you
 enter the same name.
 
 ## Several instances on one server
+
+Install them one after another. A second installer started while one is running
+stops at once with **Another installation is already running** (`--dry-run` is
+not affected).
 
 Each instance needs its own name and HTTP port, and the gevent port (HTTP + 3) must be
 free too. A convenient pattern is to space ports by 100: `8069`, `8169`, `8269` …

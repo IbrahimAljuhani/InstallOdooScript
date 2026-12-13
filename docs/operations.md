@@ -56,7 +56,7 @@ Main settings written by the installer:
 | `workers` | See [installation.md](installation.md#workers-prefork-mode) |
 | `limit_time_cpu` / `limit_time_real` | `600` / `1200` with workers |
 | `limit_memory_soft` / `limit_memory_hard` | 600 MB / 1.6 GB per worker, with workers |
-| `db_maxconn` | `16`, with workers |
+| `db_maxconn` / `db_maxconn_gevent` | Sized to fit PostgreSQL's `max_connections` — see [installation.md](installation.md#database-connections) |
 | `addons_path` | Odoo addons + `/<instance>/custom/addons` |
 | `logfile` | `/var/log/<instance>/<instance>-server.log` |
 

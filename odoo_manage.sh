@@ -2,13 +2,13 @@
 ################################################################################
 # Odoo Instance Manager
 # Author: Ibrahim Aljuhani
-# Version: 3.1.0
+# Version: 3.1.1
 # Companion of install_odoo.sh / delete_odoo.sh (instances created by them)
 # Modes: interactive numbered menu (no arguments) | direct commands (cron/CI)
 ################################################################################
 set -euo pipefail
 
-TOOL_VERSION="3.1.0"
+TOOL_VERSION="3.1.1"
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Colors & output helpers
@@ -210,10 +210,14 @@ inst_domain() {
     grep -m1 -E '^[[:space:]]*server_name' "$site" | awk '{print $2}' | tr -d ';' || true
 }
 
-inst_cert() {   # path of the Let's Encrypt certificate used by the instance
-    local site="/etc/nginx/sites-available/$1"
+inst_cert() {   # path of the real (Let's Encrypt) certificate used by the instance
+    # Every site has a 443 block with the installer's self-signed placeholder
+    # (/etc/nginx/ssl/dummy.crt) until certbot replaces it — that is not SSL.
+    local site="/etc/nginx/sites-available/$1" c
     [ -f "$site" ] || return 0
-    grep -m1 -E '^[[:space:]]*ssl_certificate[[:space:]]' "$site" | awk '{print $2}' | tr -d ';' || true
+    c=$(grep -m1 -E '^[[:space:]]*ssl_certificate[[:space:]]' "$site" | awk '{print $2}' | tr -d ';' || true)
+    [[ "$c" == /etc/nginx/ssl/dummy.crt ]] && c=""
+    echo "$c"
 }
 
 filestore_root() { echo "/$1/.local/share/Odoo/filestore"; }
@@ -472,7 +476,9 @@ EOF
     echo "    Admin login    : $login"
     echo -e "    Admin password : ${BOLD}${RED}$pw${NC}   (also saved in $SECRETS_FILE)"
     local dom; dom=$(inst_domain "$u")
-    if [[ -n "$dom" ]]; then echo "    Open           : https://$dom/web/login?db=$db"
+    if [[ -n "$dom" ]]; then
+        local scheme="http"; [[ -n "$(inst_cert "$u")" ]] && scheme="https"
+        echo "    Open           : $scheme://$dom/web/login?db=$db"
     else echo "    Open           : http://$(hostname -I | awk '{print $1}'):$(conf_get "$u" http_port)/web/login?db=$db"; fi
     echo -e "  ${YELLOW}Change the password after the first login and clear this screen.${NC}"
 }
@@ -809,7 +815,7 @@ cmd_security_report() {
         if grep -qE '^[[:space:]]*server_tokens[[:space:]]+off;' /etc/nginx/nginx.conf 2>/dev/null; then row_ok "Nginx version" "hidden"
         else row_warn "Nginx version" "exposed (server_tokens)"; fi
         dom=$(inst_domain "$u")
-        if grep -q ssl_certificate "$site"; then row_ok "HTTPS" "enabled ($dom)"; else row_warn "HTTPS" "not enabled"; fi
+        if [[ -n "$(inst_cert "$u")" ]]; then row_ok "HTTPS" "enabled ($dom)"; else row_warn "HTTPS" "not enabled"; fi
     else
         row_warn "Odoo port exposure" "direct on $iface:$(conf_get "$u" http_port), no Nginx/TLS"
     fi

@@ -28,10 +28,10 @@ does **not** protect against.
    against the release's `SHA256SUMS`:
 
    ```bash
-   git clone --branch 3.1.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+   git clone --branch 3.1.1 https://github.com/IbrahimAljuhani/InstallOdooScript.git
    cd InstallOdooScript
    sha256sum -c SHA256SUMS            # every line must say OK
-   git verify-tag 3.1.0               # if the tag is signed (shows "Good signature")
+   git verify-tag 3.1.1               # if the tag is signed (shows "Good signature")
    ```
 
 2. **Read the scripts.** They are plain Bash, with no compiled or obfuscated parts and
@@ -63,7 +63,7 @@ These changes are **server-wide**:
 | wkhtmltopdf | Package `wkhtmltox` (shared by all instances) | No |
 | Nginx *(with `--nginx`)* | Installed if missing. In `nginx.conf`: `server_tokens off` and `client_max_body_size 1G`. Ubuntu's `default` site is disabled and replaced by `000-default-block`. Shared files in `conf.d/` (see [reference.md](reference.md#file-locations)) | The instance's site; `ws_upgrade_map.conf` when no instance is left. The other shared files and `nginx.conf` settings stay |
 | UFW *(with `--nginx`)* | Your SSH port(s) are allowed first, then UFW is enabled. 80/443 are opened (or limited to Cloudflare), and the Odoo port is denied | The instance's port rule |
-| Certbot *(with `--ssl`)* | Certificate for the domain; renewal by Certbot's own systemd timer | No |
+| Certbot *(with `--ssl`)* | Certificate for the domain; renewal by Certbot's own systemd timer | The certificate, unless `--keep-db` is used or another site uses it. Certbot itself stays |
 | Tools | `/usr/local/lib/odoo-manage/` and the command `/usr/local/sbin/odoo-manage` | No |
 | Root files | `/root/odoo-secrets.txt`, `/root/odoo-installs/`, `/root/odoo-backups/` (all root-only) | Kept on purpose |
 
