@@ -144,6 +144,53 @@ Release notes: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## Using it with an AI assistant
+
+If you manage your server with an AI assistant (Claude Code or Codex, for example), give it the
+**agent skill** in [skills/odoo-server-manager/SKILL.md](skills/odoo-server-manager/SKILL.md).
+
+**What the assistant gets from it:**
+- The toolkit's own commands for each task, instead of improvised manual steps.
+- Its safety rules:
+  - look at the server before acting, and preview first;
+  - back up before risky steps;
+  - ask you before anything that cannot be undone;
+  - never display passwords.
+
+**Get the skill.** It is on the `main` branch; the 3.2.0 release files do not include it.
+The clone goes into its own folder, so it does not clash with a copy you cloned to install:
+
+```bash
+git clone --depth 1 https://github.com/IbrahimAljuhani/InstallOdooScript.git odoo-skill
+```
+
+**Claude Code:** copy it into your skills directory. It is used automatically when you ask
+about installing or managing Odoo.
+
+```bash
+mkdir -p ~/.claude/skills && cp -r odoo-skill/skills/odoo-server-manager ~/.claude/skills/
+```
+
+**Codex (OpenAI):** the same skill works. Copy it into Codex's skills directory, then
+restart Codex.
+
+```bash
+mkdir -p ~/.codex/skills && cp -r odoo-skill/skills/odoo-server-manager ~/.codex/skills/
+```
+
+To update the skill later, run `git -C odoo-skill pull` and copy it again.
+
+**Other assistants:** add the folder as a skill if the assistant supports skills, or give it
+the `SKILL.md` file (or its link) at the start of the conversation.
+
+The skill follows the current release. Update your copy when you update the toolkit. An
+assistant still runs commands as root on your server: read what it proposes before you
+approve it.
+
+The website also has an index for AI tools: [odoo.ia.sa/llms.txt](https://odoo.ia.sa/llms.txt).
+
+---
+
 ## Author
 
 **Ibrahim Aljuhani** — [github.com/IbrahimAljuhani/InstallOdooScript](https://github.com/IbrahimAljuhani/InstallOdooScript)
