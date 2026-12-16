@@ -183,9 +183,36 @@ To update the skill later, run `git -C odoo-skill pull` and copy it again.
 **Other assistants:** add the folder as a skill if the assistant supports skills, or give it
 the `SKILL.md` file (or its link) at the start of the conversation.
 
-The skill follows the current release. Update your copy when you update the toolkit. An
-assistant still runs commands as root on your server: read what it proposes before you
-approve it.
+The skill follows the current release. Update your copy when you update the toolkit.
+
+### sudo and the assistant
+
+An assistant cannot type your sudo password, so `odoo-manage` commands fail when it runs
+them. You have two choices:
+
+- **Run the commands yourself.** The assistant proposes a command and you paste it into
+  your own terminal. Nothing on the server changes.
+- **Allow `odoo-manage` without a password, and nothing else:**
+
+  ```bash
+  echo "$USER ALL=(root) NOPASSWD: /usr/local/sbin/odoo-manage" | sudo tee /etc/sudoers.d/odoo-manage-ai
+  sudo chmod 440 /etc/sudoers.d/odoo-manage-ai
+  sudo visudo -cf /etc/sudoers.d/odoo-manage-ai      # must print "parsed OK"
+  ```
+
+  Remove the rule when you are done:
+
+  ```bash
+  sudo rm /etc/sudoers.d/odoo-manage-ai
+  ```
+
+  - **It is not a small permission.** `odoo-manage` can delete instances and databases,
+    so the rule gives your user full control of Odoo without a password, for you and for
+    anything that runs as you.
+  - **Keep the assistant asking before each command.** In Claude Code that is manual
+    mode: press Shift+Tab until the status line shows it. Read each command before you
+    approve it.
+  - **Every other sudo command still needs your password.**
 
 The website also has an index for AI tools: [odoo.ia.sa/llms.txt](https://odoo.ia.sa/llms.txt).
 
