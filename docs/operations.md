@@ -76,7 +76,10 @@ sudo -u <instance> /<instance>/venv/bin/pip install <package>
 sudo systemctl restart <instance>-server
 ```
 
-Then in Odoo: **Apps → Update Apps List**, search for the module and install it.
+Then in Odoo:
+1. Turn on developer mode (add `?debug=1` to the address). **Update Apps List** only shows in that mode.
+2. Go to **Apps → Update Apps List**.
+3. Clear the "Apps" filter in the search box, search for the module and install it.
 
 After copying a new version of the module, update it with a backup and automatic
 rollback ([details](odoo-manage.md#updates)):

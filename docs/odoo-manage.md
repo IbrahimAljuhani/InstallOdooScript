@@ -218,7 +218,8 @@ sudo odoo-manage update-modules --instance prod --db mycompany --modules all
 The steps, in order:
 
 1. Checks that every module is installed in the database. New modules are installed
-   from **Apps** (run **Update Apps List** first).
+   from **Apps** (run **Update Apps List** first; it only shows in developer mode,
+   `?debug=1`).
 2. Backs up each database (refuses to continue if a backup fails).
 3. Stops the service, so no user works on the database during the update.
 4. Runs Odoo with the instance's config file (`-c`), so custom addons are found.

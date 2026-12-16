@@ -135,7 +135,12 @@ sudo chown -R prod:prod /prod/custom/addons/my_module
 sudo -u prod /prod/venv/bin/pip install <package>     # only if the module needs Python packages
 sudo systemctl restart prod-server
 ```
-Then, in Odoo: **Apps → Update Apps List**, search for the module and install it. To update it later, copy the new version over the old one and run `update-modules` as above.
+Then, in Odoo:
+1. Turn on developer mode (add `?debug=1` to the address). **Update Apps List** only shows in that mode.
+2. Go to **Apps → Update Apps List**.
+3. Clear the "Apps" filter in the search box, search for the module and install it.
+
+To update it later, copy the new version over the old one and run `update-modules` as above.
 
 Third-party modules can contain vulnerabilities, and `update-odoo` does not update them. Advise the user to install modules from sources they trust and to follow their updates.
 
