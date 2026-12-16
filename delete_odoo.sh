@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Instance Deletion Script
 # Author: Ibrahim Aljuhani
-# Compatible with: install_odoo.sh v3.2.0
+# Compatible with: install_odoo.sh v3.3.0
 # Features: Safe detection, Dry-run, Non-interactive, Backup, Full cleanup
 ################################################################################
 set -euo pipefail
@@ -50,14 +50,31 @@ box_title() {   # box_title <text> [icon]
     l=$(( (BOX_W - len) / 2 )); r=$(( BOX_W - len - l ))
     printf "${BOX_C}║${NC}%*s${BOLD}%s${NC}%*s${BOX_C}║${NC}\n" "$l" "" "$text" "$r" ""
 }
+# Values and text are never cut: names and paths must stay readable.
 box_row() {     # box_row <label> <value> [value colour]
-    local label="$1" val="$2" vc="${3:-}" max=$(( BOX_W - 27 ))
-    if (( ${#val} > max )); then val="${val:0:$((max - 3))}..."; fi
-    printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : ${vc}%-${max}s${NC}${BOX_C}║${NC}\n" "$label" "$val"
+    local label="$1" val="$2" vc="${3:-}" max=$(( BOX_W - 27 )) wide=$(( BOX_W - 5 ))
+    if (( ${#val} <= max )); then
+        printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : ${vc}%-${max}s${NC}${BOX_C}║${NC}\n" "$label" "$val"
+        return
+    fi
+    # Too long for the value column: the whole value goes on the lines below
+    printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : %-${max}s${BOX_C}║${NC}\n" "$label" ""
+    while [[ -n "$val" ]]; do
+        printf "${BOX_C}║${NC}    ${vc}%-${wide}s${NC} ${BOX_C}║${NC}\n" "${val:0:wide}"
+        val="${val:wide}"
+    done
 }
-box_line() {    # box_line <text>
-    local text="$1" max=$(( BOX_W - 2 ))
-    if (( ${#text} > max )); then text="${text:0:$((max - 3))}..."; fi
+box_line() {    # box_line <text> — long text wraps at a space
+    local text="$1" max=$(( BOX_W - 2 )) line cut
+    while (( ${#text} > max )); do
+        line="${text:0:max-1}"; cut="${line% *}"     # wrapped lines keep a space before the frame
+        # Break at the last space, unless that leaves a very short line
+        if [[ "${text:max-1:1}" != " " ]] && (( ${#cut} < ${#line} && ${#cut} > max / 2 )); then
+            line="$cut"
+        fi
+        printf "${BOX_C}║${NC}  %-${max}s${BOX_C}║${NC}\n" "$line"
+        text="${text:${#line}}"; text="${text# }"
+    done
     printf "${BOX_C}║${NC}  %-${max}s${BOX_C}║${NC}\n" "$text"
 }
 
@@ -76,7 +93,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Instance Deletion Tool"
-    box_title "Version 3.2.0"
+    box_title "Version 3.3.0"
     box_bottom
     echo ""
 }
@@ -137,7 +154,7 @@ show_help() {
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Instance Detection
-#  Validates all artifacts created by install_odoo.sh v3.2.0
+#  Validates all artifacts created by install_odoo.sh v3.3.0
 # ─────────────────────────────────────────────────────────────────────────────
 is_odoo_instance() {
     local user="$1"
@@ -664,10 +681,12 @@ step_cleanup_shared_nginx_conf() {
                 | grep -c '\-server\.service$' 2>/dev/null || true)
     [[ "$remaining" =~ ^[0-9]+$ ]] || remaining=0
 
-    # Subtract the current instance (it may still be listed until daemon-reload)
-    if systemctl list-unit-files --type=service 2>/dev/null \
-            | awk '{print $1}' \
-            | grep -q "^${OE_USER}-server\.service$"; then
+    # Subtract the current instance (still listed in a dry run, or until
+    # daemon-reload). The list is read first: "awk | grep -q" under pipefail
+    # failed when grep stopped early (awk got SIGPIPE), so it was never subtracted.
+    local units
+    units=$(systemctl list-unit-files --type=service --state=enabled,generated 2>/dev/null | awk '{print $1}' || true)
+    if grep -qxF "${OE_USER}-server.service" <<< "$units"; then
         remaining=$((remaining - 1))
     fi
 

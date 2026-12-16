@@ -12,6 +12,7 @@
 - [Restore](#restore)
 - [Automatic backups](#automatic-backups)
 - [Security](#security)
+- [Security alerts](#security-alerts)
 - [Deleting an instance](#deleting-an-instance)
 - [Logs](#logs)
 
@@ -59,11 +60,11 @@ Pick an instance, then:
 
 | Menu | Actions |
 |---|---|
-| 2 Service control | status, start, stop, restart, live log, last 100 log lines |
+| 2 Service control | status, start, stop, restart, live log, last 100 log lines, log errors only |
 | 3 Databases | list, create, duplicate, rename, delete, import (.zip / .dump), export (.zip), open the web database manager temporarily |
 | 4 Backup & Restore | back up now (one or all databases), restore, list backups, schedule, clean old backups |
-| 5 Modules & Updates | update modules in one or all databases, update Odoo's source |
-| 6 Security | security report, `list_db`, `dbfilter`, new master password, refresh Cloudflare ranges |
+| 5 Modules & Updates | update modules in one or all databases, update Odoo's source, add or update modules from odoo-addons (optional) |
+| 6 Security | security report, `list_db`, `dbfilter`, new master password, refresh Cloudflare ranges, Odoo security alerts, login rate limit |
 | 9 Delete instance | delete, with optional backup and `--keep-db` |
 
 ## Commands
@@ -74,6 +75,7 @@ Every menu action is also a command, for scripts and cron:
 sudo odoo-manage list
 sudo odoo-manage status     --instance N
 sudo odoo-manage start|stop|restart --instance N
+sudo odoo-manage logs       --instance N [--errors] [--lines L]
 sudo odoo-manage dbs        --instance N
 sudo odoo-manage create-db  --instance N --db NAME [--login LOGIN]
 sudo odoo-manage duplicate  --instance N --db NAME --to NEW [--neutralize]
@@ -84,6 +86,7 @@ sudo odoo-manage export     --instance N --db NAME
 sudo odoo-manage db-manager --instance N (--open [--minutes M] [--ip IP] | --close | --status)
 sudo odoo-manage update-modules --instance N (--db NAME | --all) --modules LIST|all
 sudo odoo-manage update-odoo    --instance N [--yes]
+sudo odoo-manage addons     --instance N [--install NAME[,NAME] (--db NAME | --all) | --update [--yes]]
 sudo odoo-manage backup     --instance N (--db NAME | --all) [--keep K]
 sudo odoo-manage backups    --instance N
 sudo odoo-manage restore    --instance N --file DIR [--db NAME] [--overwrite] [--neutralize] [--yes]
@@ -91,8 +94,10 @@ sudo odoo-manage schedule   --instance N (--daily | --weekly | --off) [--keep K]
 sudo odoo-manage security   --instance N
 sudo odoo-manage list-db    --instance N (--on | --off)
 sudo odoo-manage dbfilter   --instance N (--value REGEX | --clear)
-sudo odoo-manage master-password --instance N
+sudo odoo-manage master-password --instance N [--hash]
 sudo odoo-manage cf-refresh [--prune]
+sudo odoo-manage alerts     [--instance N]
+sudo odoo-manage login-limit --instance N [--rate R | --off]
 sudo odoo-manage delete     --instance N [--backup] [--keep-db] [--force] [--dry-run]
 sudo odoo-manage help
 ```
@@ -265,6 +270,59 @@ Only the Odoo Community source (`/<instance>/<instance>-server`) is updated. Ent
 addons and your custom modules are updated by copying their new version, then
 `update-modules`.
 
+### Modules from odoo-addons (optional)
+
+[odoo-addons](https://github.com/IbrahimAljuhani/odoo-addons) is a separate repository of
+open-source Odoo modules by the author of this toolkit, with one branch per Odoo version
+(17.0–20.0). **It is optional:** the toolkit works fully without it. Nothing is
+downloaded until you open the list, and nothing is installed until you choose a module.
+
+In the menu: **Modules & Updates → 4) Add modules from odoo-addons**. It shows the
+modules for the instance's Odoo version and asks for the numbers to install and the
+database. The same as commands:
+
+```bash
+sudo odoo-manage addons --instance prod                                   # list
+sudo odoo-manage addons --instance prod --install module_a --db mycompany # install
+sudo odoo-manage addons --instance prod --install module_a,module_b --all
+sudo odoo-manage addons --instance prod --update                          # show what is new
+sudo odoo-manage addons --instance prod --update --yes                    # apply
+```
+
+**The list:**
+- The first time, the branch of your Odoo version is downloaded into
+  `/<instance>/custom/odoo-addons`, as the instance user.
+- Each module shows its name, version and short description, and where it is
+  installed. **(update available)** marks an installed module that has a newer version.
+- Listing only checks GitHub. The files Odoo uses change only during an install or an
+  update.
+- The module descriptions are read as data and never run.
+
+**Install:**
+1. Checks that the module exists for your Odoo version, and that the Python packages
+   and programs it needs are on the server. If one is missing, it stops and shows the
+   command that installs it.
+2. Skips the databases where the module is already installed.
+3. Backs up each database, then stops the service.
+4. Adds `/<instance>/custom/odoo-addons` to `addons_path` (once).
+5. Installs the module with Odoo (`-i`), and checks that it really is installed.
+6. Starts the service and checks that Odoo answers.
+
+If a step fails, the databases are restored from the backups and the service is
+started again. After the install the module is in Odoo under **Apps**, like any other.
+Its dependencies from Odoo itself (for example `sale`) are installed with it.
+
+**Update:**
+- Without `--yes` it shows the version on the server and the newest one, the changed
+  modules, and the databases that use them. It changes nothing.
+- With `--yes` it backs up those databases, moves the files to the newest version and
+  updates the changed modules where they are installed, with the same rollback.
+- It refuses if a module installed in a database was removed from the repository:
+  uninstall it in Odoo first.
+
+The modules run inside Odoo with its permissions, like any module. Install only the
+ones you need.
+
 ### During an update
 
 - Odoo is unavailable while the update runs (minutes for `all` on a large database).
@@ -386,11 +444,46 @@ These checks only report; nothing is changed. How to fix each one:
 | `dbfilter --value '^mycompany$'` | Serves only that database |
 | `dbfilter --value '^%d$'` | Database named after the domain's first label (`erp.example.com` → `erp`) |
 | `dbfilter --clear` | Removes the filter |
-| `master-password` | New random master password, saved in `/root/odoo-secrets.txt`; restarts the service |
+| `master-password` | New random master password, saved in `/root/odoo-secrets.txt` and stored hashed in the config; restarts the service |
+| `master-password --hash` | Keeps the current master password and stores it hashed instead of in plain text; restarts the service |
 | `cf-refresh [--prune]` | Updates the Cloudflare ranges on 80/443 and the Nginx real-IP list (server-wide) |
+| `login-limit [--rate R]` | Limits login attempts in Nginx: 10 at once, then R per minute per visitor IP (default 10). Page loads are not counted. On by default from 3.3.0; run it once on older servers |
+| `login-limit --off` | Removes the limit |
 
 Config changes keep a `.bak` copy of `/etc/<instance>-server.conf` and restart the
 service.
+
+## Security alerts
+
+```bash
+sudo odoo-manage alerts                  # all instances on the server
+sudo odoo-manage alerts --instance prod
+```
+
+Shows the active Odoo security alerts published on
+[odoo.ia.sa/en/news](https://odoo.ia.sa/en/news/) and compares each one with the Odoo
+version of your instances. Also in the menu: **Security → Odoo security alerts**.
+
+| Mark | Meaning |
+|---|---|
+| ❌ | The alert affects an instance on this server. It shows the command that fixes it, for example `update-odoo`, which first shows what is new and changes nothing until you add `--yes` |
+| ✅ | The alert concerns other Odoo versions, or your instance already has the fix (**Fixed:** line) |
+| ⚠️ | The alert is about an optional tool or module: it affects you only if you use it |
+
+- **Only when you ask.** The alerts are read only when you run this command. `status`,
+  the security report and scheduled backups never connect to the website.
+- **Nothing is sent.** It is a plain download of
+  [news.json](https://odoo.ia.sa/news.json), like opening the page in a browser.
+- **Nothing is run.** The file is read as data:
+  - control characters are removed from its texts;
+  - links outside `odoo.ia.sa` are not shown;
+  - the fix command is written by the tool, never copied from the file.
+- **Already fixed?** When an alert gives the time its fix reached each Odoo branch
+  (`fixed_in`), the command compares it with the newest commit in the instance's
+  Odoo source. An instance updated after that time is shown as **Fixed**. Without
+  `fixed_in`, every instance on an affected version is shown as affected.
+- **Expired and resolved alerts are hidden.**
+- **Without internet** the command stops with a message and changes nothing.
 
 ## Deleting an instance
 
@@ -404,4 +497,26 @@ backup timer. Existing backups in `/root/odoo-backups/<instance>/` are kept. See
 
 ## Logs
 
-Every action is logged with time and instance in `/var/log/odoo-manage.log`.
+Odoo's own log, without reading it all:
+
+```bash
+sudo odoo-manage logs --instance prod                  # last 100 lines (--lines L for more)
+sudo odoo-manage logs --instance prod --errors         # only errors, with tracebacks
+sudo odoo-manage logs --instance prod --errors --lines 50000
+```
+
+`--errors`:
+
+- reads the last 5000 lines and keeps only ERROR and CRITICAL entries, each with its
+  traceback;
+- groups identical errors (numbers ignored), showing how many times each happened,
+  when it was first and last seen, and in which databases;
+- shows the 10 most recent kinds, newest at the bottom, and keeps the end of long
+  tracebacks, where the cause is;
+- removes control characters, because log lines can contain text sent by visitors.
+
+The health check counts the errors and points to this command. In the menu:
+**Service control → Log errors only**.
+
+Every action of `odoo-manage` itself is logged with time and instance in
+`/var/log/odoo-manage.log`.

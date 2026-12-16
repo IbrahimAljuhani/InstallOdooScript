@@ -1,5 +1,103 @@
 # Changelog
 
+## 3.3.0 — 2026-12-16
+
+Security, error logs, optional modules and AI assistants. Tested on Ubuntu 24.04 with
+Odoo 18 and 19.
+
+**Existing servers:** copy the new `odoo_manage.sh` and `delete_odoo.sh` into place (see
+[odoo-manage → Installation](docs/odoo-manage.md#installation)). New installs get the
+login limit and the hashed master password automatically. On instances installed
+before 3.3.0, turn them on once:
+
+```bash
+sudo odoo-manage login-limit --instance prod
+sudo odoo-manage master-password --instance prod --hash
+```
+
+### Added
+- **`odoo-manage alerts`** (and **Security → Odoo security alerts** in the menu). It
+  shows the active Odoo security alerts published on
+  [odoo.ia.sa/en/news](https://odoo.ia.sa/en/news/) and marks each one:
+  - ❌ affects an instance on this server, with the command that fixes it;
+  - ✅ concerns other Odoo versions;
+  - ⚠️ concerns an optional tool, so it matters only if you use it.
+
+  It connects only when you run it. The file is read as data, never executed, and
+  nothing about the server is sent. The security report reminds you of the command.
+- **`odoo-manage logs --instance N [--errors] [--lines L]`** (and **Service control →
+  Log errors only**). With `--errors` it shows only the errors from the last 5000
+  lines of Odoo's log, each with its traceback. Identical errors are grouped with
+  their count, first and last time, and databases. The health check points to it when
+  it finds errors.
+- **Login rate limit in Nginx**, on by default for new installs. Each visitor IP may
+  send 10 login attempts at once, then 10 per minute; after that it gets HTTP 429 for
+  a few seconds.
+  - It covers login, the 2FA code, sign-up, password reset and API login.
+  - Only POSTs count, so browsing is never slowed.
+  - `odoo-manage login-limit --instance N [--rate R | --off]` adds it to existing
+    servers or changes it (also **Security → Login rate limit** in the menu).
+  - The security report shows whether it is on.
+- **Master password stored hashed** (`pbkdf2-sha512`, Odoo's own format) in
+  `/etc/<instance>-server.conf`. New installs and `master-password` do it
+  automatically. `master-password --hash` (also **Security → 8** in the menu) converts
+  an existing password without changing it. The plain text stays only in the root-only
+  secrets file.
+- **Optional modules from [odoo-addons](https://github.com/IbrahimAljuhani/odoo-addons)**
+  (`odoo-manage addons`, also **Modules & Updates → 4 and 5** in the menu). odoo-addons
+  is a separate repository of open-source modules, one branch per Odoo version. It is
+  optional: nothing is downloaded until you open the list, and nothing is installed
+  until you choose.
+  - **The list:** the modules for the instance's Odoo version, where each one is
+    installed, and whether an update is available.
+  - **Install:** pick by number in the menu, or `--install NAME --db DB|--all`. It
+    checks the Python packages and programs the module needs, backs up the database,
+    installs, checks that the module really is installed, and rolls back if anything
+    fails.
+  - **Update:** `--update` shows what changed; with `--yes` it updates the installed
+    modules with a backup and rollback.
+- **Use it with an AI assistant** ([README → Using it with an AI assistant](README.md#using-it-with-an-ai-assistant)).
+  - **The skill:** an agent skill, `skills/odoo-server-manager/SKILL.md`, that works
+    in Claude Code, Codex and other assistants.
+  - **What it teaches the assistant:** the toolkit's own command for each task, and
+    its safety rules. The assistant looks at the server first and previews changes. It
+    backs up before risky steps, asks before anything that cannot be undone, and never
+    shows passwords.
+  - **sudo:** the README explains the choice between running the commands yourself and
+    allowing only `odoo-manage` without a password, with what that rule permits and how
+    to remove it.
+  - **On the website:** an index for AI tools at
+    [odoo.ia.sa/llms.txt](https://odoo.ia.sa/llms.txt).
+  - **In the release:** the skill is part of the release files from this version on.
+- **`alerts` knows when you are already fixed.** An alert can give the time its fix
+  reached each Odoo branch (`fixed_in`). Instances whose Odoo code is newer are shown
+  as ✅ **Fixed**.
+
+### Fixed
+- **The installer no longer stops silently.** A failed command inside a step used
+  to end the script with no message. It now says which step stopped.
+- **A temporary Ubuntu mirror problem no longer ends the install at once.** This is
+  the case where an update is listed but its file returns `404 Not Found`, which
+  is often seen only over IPv6. The installer retries once over IPv4 after 60
+  seconds. If that also fails, it explains that the mirror is being updated and
+  that nothing of Odoo was installed yet.
+- `delete_odoo.sh --dry-run` counted the instance being deleted among the "other
+  instances still active".
+- Log lines shown by the health check and the menu no longer pass terminal control
+  characters through. A visitor could put them in a request path to change what the
+  admin's terminal shows.
+- The installer's **Production Hardening Checklist** no longer asks you to enable
+  automatic OS updates when they are already on (the Ubuntu default). It checks
+  `unattended-upgrades` the same way the security report does. When updates are off,
+  it shows the right command: `apt install` if the package is missing, or
+  `dpkg-reconfigure` if it is installed but turned off.
+- **Boxes no longer cut long text.** Before, a line longer than the box ended in
+  `...`. This happened to the path of the password file in the installer's
+  **SECURITY REMINDER**, and could happen to the log path or domain of an instance
+  with a long name, which then could not be copied. Now a long value moves to its own
+  line below the label, and long text wraps at a space. This applies to
+  `install_odoo.sh` and `delete_odoo.sh`.
+
 ## 3.2.0 — 2026-12-13
 
 Updates, database tools and server checks in `odoo-manage`. Tested on Ubuntu 24.04
@@ -51,6 +149,8 @@ change.
   database behind; it is removed automatically.
 - If the filestore cannot be unpacked during a restore (disk full), the restored
   database is kept and a warning is shown, instead of stopping with the service down.
+- `odoo-manage --help` and `odoo-manage -h` show the help. Before, they stopped with
+  "Unknown command" (only `odoo-manage help` worked).
 
 ## 3.1.1 — 2026-12-13
 

@@ -33,8 +33,14 @@ Odoo writes to its own log file, which is rotated daily by logrotate:
 ```bash
 sudo tail -f /var/log/<instance>/<instance>-server.log         # live
 sudo tail -n 100 /var/log/<instance>/<instance>-server.log     # last 100 lines
-sudo grep -E ' (ERROR|CRITICAL) ' /var/log/<instance>/<instance>-server.log | tail -20
+sudo odoo-manage logs --instance <instance> --errors            # errors only, with tracebacks
 ```
+
+`logs --errors` reads the last 5000 lines (`--lines 50000` to look further back) and
+shows only ERROR and CRITICAL entries with their tracebacks. Identical errors are
+grouped with their count and first/last time, so one error repeated 200 times takes
+one entry. Long tracebacks keep their end, where the cause is. Control characters
+are removed, because log lines can contain text sent by visitors.
 
 `journalctl -u <instance>-server` only shows systemd messages and errors from before
 the log file is opened. Use it when the service does not start at all.

@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Multi-Instance Installation Script
 # Author: Ibrahim Aljuhani
-# Version: 3.2.0
+# Version: 3.3.0
 # Supports: Ubuntu 22.04+
 # Architecture: Configuration-First Pattern (Gather → Validate → Execute)
 # Modes: Interactive | Non-Interactive | Dry-Run
@@ -32,6 +32,7 @@ CYAN="$ACCENT"; BLUE="$ACCENT"; PURPLE="$ACCENT"
 # Ctrl+C / kill: say so plainly. Without this, an interrupted command (e.g. the
 # git clone) looked like a real failure ("branch may not exist", "[FATAL] …").
 INTERRUPTED=false
+ERROR_SHOWN=false   # an error message was already printed (on_exit adds none)
 CURRENT_STEP="configuration (nothing was installed)"
 on_interrupt() {
     INTERRUPTED=true
@@ -45,6 +46,7 @@ on_err() {
     $INTERRUPTED && return 0
     # 130/143: a command run through sudo was stopped by Ctrl+C / kill (see print_error).
     if (( $1 == 130 || $1 == 143 )); then on_interrupt; fi
+    ERROR_SHOWN=true
     echo -e "${RED}[FATAL]${NC} Script aborted unexpectedly at line $2 — check the output above." >&2
 }
 trap 'on_err $? $LINENO' ERR
@@ -58,6 +60,7 @@ print_warn()      { echo -e "${YELLOW}[⚠ WARN ]${NC} $1"; }
 print_error()     {
     local rc=$?
     if (( rc == 130 || rc == 143 )) || $INTERRUPTED; then on_interrupt; fi
+    ERROR_SHOWN=true
     echo -e "${RED}[✖ ERROR]${NC} $1"; exit 1
 }
 print_step()      { echo -e "${CYAN}[  ==>  ]${NC} $1"; }
@@ -81,14 +84,31 @@ box_title() {   # box_title <text> [icon]
     l=$(( (BOX_W - len) / 2 )); r=$(( BOX_W - len - l ))
     printf "${BOX_C}║${NC}%*s${BOLD}%s${NC}%*s${BOX_C}║${NC}\n" "$l" "" "$text" "$r" ""
 }
+# Values and text are never cut: paths, URLs and passwords must stay copyable.
 box_row() {     # box_row <label> <value> [value colour]
-    local label="$1" val="$2" vc="${3:-}" max=$(( BOX_W - 27 ))
-    if (( ${#val} > max )); then val="${val:0:$((max - 3))}..."; fi
-    printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : ${vc}%-${max}s${NC}${BOX_C}║${NC}\n" "$label" "$val"
+    local label="$1" val="$2" vc="${3:-}" max=$(( BOX_W - 27 )) wide=$(( BOX_W - 5 ))
+    if (( ${#val} <= max )); then
+        printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : ${vc}%-${max}s${NC}${BOX_C}║${NC}\n" "$label" "$val"
+        return
+    fi
+    # Too long for the value column: the whole value goes on the lines below
+    printf "${BOX_C}║${NC}  ${LABEL}%-22s${NC} : %-${max}s${BOX_C}║${NC}\n" "$label" ""
+    while [[ -n "$val" ]]; do
+        printf "${BOX_C}║${NC}    ${vc}%-${wide}s${NC} ${BOX_C}║${NC}\n" "${val:0:wide}"
+        val="${val:wide}"
+    done
 }
-box_line() {    # box_line <text> — a free text line
-    local text="$1" max=$(( BOX_W - 2 ))
-    if (( ${#text} > max )); then text="${text:0:$((max - 3))}..."; fi
+box_line() {    # box_line <text> — a free text line; long text wraps at a space
+    local text="$1" max=$(( BOX_W - 2 )) line cut
+    while (( ${#text} > max )); do
+        line="${text:0:max-1}"; cut="${line% *}"     # wrapped lines keep a space before the frame
+        # Break at the last space, unless that leaves a very short line
+        if [[ "${text:max-1:1}" != " " ]] && (( ${#cut} < ${#line} && ${#cut} > max / 2 )); then
+            line="$cut"
+        fi
+        printf "${BOX_C}║${NC}  %-${max}s${BOX_C}║${NC}\n" "$line"
+        text="${text:${#line}}"; text="${text# }"
+    done
     printf "${BOX_C}║${NC}  %-${max}s${BOX_C}║${NC}\n" "$text"
 }
 
@@ -96,7 +116,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Multi-Instance Installer"
-    box_title "Version 3.2.0"
+    box_title "Version 3.3.0"
     box_bottom
     echo ""
 }
@@ -164,6 +184,11 @@ work_tmp() {
 on_exit() {
     local rc=$?
     [[ -z "$WORK_TMP" ]] || rm -rf "$WORK_TMP"
+    # set -e stops the script silently when a command fails inside a function
+    # (the ERR trap does not run there). Say where it stopped.
+    if (( rc != 0 )) && ! $ERROR_SHOWN && ! $INTERRUPTED; then
+        echo -e "${RED}[✖ ERROR]${NC} Installation stopped during: ${CURRENT_STEP} (exit $rc). The cause is in the output above." >&2
+    fi
     if (( rc != 0 )) && $MARKER_CREATED && [ -f "$MANIFEST_DIR/.installing_$OE_USER" ]; then
         echo -e "${YELLOW}[⚠ WARN ]${NC} Installation of '$OE_USER' did not finish. Clean it up with:" >&2
         echo "            sudo ./delete_odoo.sh --instance $OE_USER     (or run this installer again)" >&2
@@ -291,7 +316,7 @@ warn_if_domain_not_behind_cloudflare() {
         return
     fi
 
-    if command -v python3 &>/dev/null && python3 - "$resolved_ip" <<PYEOF
+    if command -v python3 &>/dev/null && python3 -I - "$resolved_ip" <<PYEOF
 import ipaddress, sys
 ip = ipaddress.ip_address(sys.argv[1])
 ranges = """$CF_IPV4_LIST
@@ -475,7 +500,7 @@ validate_domain() {
 #  Highest Python covered by official pins: 3.14
 # ─────────────────────────────────────────────────────────────────────────────
 get_python_version() {
-    python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "0.0"
+    python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "0.0"
 }
 
 odoo_min_python() {
@@ -534,7 +559,7 @@ parse_arguments() {
             --cloudflare)       CLOUDFLARE_LOCK="true"; shift ;;
             --no-cloudflare)    CLOUDFLARE_LOCK="false"; shift ;;
             --help|-h)          show_help; exit 0 ;;
-            *)                  echo -e "${RED}[✖ ERROR]${NC} Unknown option: '$1' (see --help)" >&2; exit 1 ;;
+            *)                  ERROR_SHOWN=true; echo -e "${RED}[✖ ERROR]${NC} Unknown option: '$1' (see --help)" >&2; exit 1 ;;
         esac
     done
 }
@@ -543,6 +568,7 @@ parse_arguments() {
 # aborts with an unhelpful FATAL message).
 require_value() {
     if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        ERROR_SHOWN=true
         echo -e "${RED}[✖ ERROR]${NC} Option '$1' requires a value (see --help)" >&2
         exit 1
     fi
@@ -916,8 +942,17 @@ step_check_ubuntu() {
 }
 
 step_update_system() {
-    sudo apt-get update -y
-    sudo apt-get full-upgrade -y
+    sudo apt-get update -y \
+        || print_error "Could not read the package lists (apt-get update). Check the server's internet and DNS, then run the installer again."
+    if ! sudo apt-get full-upgrade -y; then
+        # Ubuntu's mirrors sometimes list a new update before its files arrive
+        # (404 Not Found), often only on their IPv6 addresses. Retry once over IPv4.
+        print_warn "Some updates could not be downloaded. Trying again over IPv4 in 60 seconds..."
+        sleep 60
+        sudo apt-get -o Acquire::ForceIPv4=true update -y || true
+        sudo apt-get -o Acquire::ForceIPv4=true full-upgrade -y \
+            || print_error "System update failed. If the errors above say '404 Not Found', Ubuntu's mirror is still being updated: wait 15–30 minutes and run the installer again. Nothing of Odoo has been installed yet."
+    fi
     sudo apt-get autoremove -y
     sudo apt-get autoclean -y
     print_info "System packages updated."
@@ -1249,6 +1284,25 @@ step_create_config() {
         >> "$SECRETS_FILE"
     chmod 600 "$SECRETS_FILE"
 
+    # The config keeps the master password hashed (pbkdf2-sha512, the format Odoo
+    # writes itself), so reading the config does not reveal it. The plain text is
+    # only in the root-only secrets file. Runs as the instance user (root never runs
+    # code from the user's venv); the password goes through stdin, never argv.
+    local ADMIN_PASSWD_VALUE="$OE_SUPERADMIN" _hash _py
+    _py='import sys
+from passlib.context import CryptContext
+pw = sys.stdin.read()
+ctx = CryptContext(schemes=["pbkdf2_sha512"], pbkdf2_sha512__rounds=600000)
+h = ctx.hash(pw)
+assert pw and ctx.verify(pw, h) and h.startswith("$pbkdf2-sha512$")
+print(h)'
+    if _hash=$(printf '%s' "$OE_SUPERADMIN" | sudo -u "$OE_USER" "$VENV_PATH/bin/python" -I -c "$_py" 2>/dev/null); then
+        ADMIN_PASSWD_VALUE="$_hash"
+        print_security "Master password stored hashed in the config (plain text only in $SECRETS_FILE)."
+    else
+        print_warn "Could not hash the master password (passlib missing?) — stored in plain text."
+    fi
+
     sudo install -m 640 -o "$OE_USER" -g "$OE_USER" /dev/null "$CONFIG_FILE"
 
     # http_interface: always explicit. Odoo 20 defaults to 127.0.0.1 (19 warns
@@ -1261,7 +1315,7 @@ step_create_config() {
     # silently ignored there, so every instance would fall back to 8072).
     sudo tee "$CONFIG_FILE" > /dev/null <<EOF
 [options]
-admin_passwd       = ${OE_SUPERADMIN}
+admin_passwd       = ${ADMIN_PASSWD_VALUE}
 http_interface     = ${HTTP_INTERFACE}
 http_port          = ${OE_PORT}
 gevent_port        = ${GEVENT_PORT}
@@ -1602,6 +1656,10 @@ WSMAP
     # it; in threaded mode (workers = 0) the main HTTP port does.
     local WS_TARGET="$UPSTREAM_MAIN"
     (( OE_WORKERS > 0 )) && WS_TARGET="$UPSTREAM_WS"
+    # Login rate limit (same blocks as "odoo-manage login-limit"; Nginx variable
+    # names cannot contain "-").
+    local LL_N="${OE_USER//-/_}"
+    local LL_LOCATION='^((/[a-z][a-z](_[A-Za-z0-9@]+)?)?/web/(login(/totp)?|signup|reset_password|session/authenticate)|/xmlrpc(/2)?/common)/?$'
 
     sudo tee "$NGINX_SITE" > /dev/null <<NGINXEOF
 # ──────────────────────────────────────────────────────────────────────────
@@ -1624,6 +1682,13 @@ proxy_cache_path /var/cache/nginx/odoo_static_${OE_USER}
     inactive=60m
     max_size=2g;
 
+# odoo-manage login-limit BEGIN — slows password guessing (POSTs only, per visitor IP)
+map \$request_method \$odoo_login_key_${LL_N} {
+    POST    \$binary_remote_addr;
+    default "";
+}
+limit_req_zone \$odoo_login_key_${LL_N} zone=odoo_login_${LL_N}:10m rate=10r/m;
+# odoo-manage login-limit END
 # ── HTTPS ──────────────────────────────────────────────────────────────────
 server {
     listen 443 ssl;
@@ -1711,6 +1776,29 @@ server {
     }
 
     # ── Main Application ────────────────────────────────────────────────
+    # odoo-manage login-limit BEGIN — login, 2FA code, sign-up, password reset, API login
+    location ~ ${LL_LOCATION} {
+        limit_req zone=odoo_login_${LL_N} burst=10 nodelay;
+        limit_req_status 429;
+        error_page 429 = @odoo_login_limited;
+        proxy_pass http://${UPSTREAM_MAIN};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 600;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_hide_header X-Powered-By;
+        proxy_hide_header Server;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header X-Content-Type-Options;
+    }
+    location @odoo_login_limited {
+        default_type text/plain;
+        return 429 "Too many login attempts from your address. Wait a minute and try again.\n";
+    }
+    # odoo-manage login-limit END
     location / {
         proxy_pass http://${UPSTREAM_MAIN};
         proxy_http_version 1.1;
@@ -1770,6 +1858,24 @@ server {
         proxy_buffering off;
     }
 
+    # odoo-manage login-limit BEGIN — login, 2FA code, sign-up, password reset, API login
+    location ~ ${LL_LOCATION} {
+        limit_req zone=odoo_login_${LL_N} burst=10 nodelay;
+        limit_req_status 429;
+        error_page 429 = @odoo_login_limited;
+        proxy_pass http://${UPSTREAM_MAIN};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 600;
+    }
+    location @odoo_login_limited {
+        default_type text/plain;
+        return 429 "Too many login attempts from your address. Wait a minute and try again.\n";
+    }
+    # odoo-manage login-limit END
     location / {
         proxy_pass http://${UPSTREAM_MAIN};
         proxy_http_version 1.1;
@@ -1789,6 +1895,7 @@ NGINXEOF
     sudo nginx -t || print_error "Nginx configuration test failed!"
     sudo systemctl reload nginx
     print_info "Nginx configured for instance '$OE_USER'."
+    print_security "Login rate limit: 10 attempts at once, then 10 per minute per visitor IP (odoo-manage login-limit)."
 
     # Enable proxy_mode in Odoo config
     local CONFIG_FILE="/etc/${OE_USER}-server.conf"
@@ -1874,7 +1981,7 @@ step_generate_manifest() {
   "workers":          $OE_WORKERS,
   "cloudflare_lock":  $CLOUDFLARE_LOCK,
   "wkhtmltopdf":      $( [[ "$INSTALL_WKHTMLTOPDF" == "True" ]] && echo true || echo false ),
-  "script_version":   "3.2.0",
+  "script_version":   "3.3.0",
   "nginx_enabled":    $NGINX_EN,
   "domain":           "$NGINX_DOMAIN",
   "ssl_enabled":      $SSL_EN,
@@ -2007,7 +2114,16 @@ execute_installation() {
     echo "        sudo systemctl restart ${OE_USER}-server"
     echo ""
     echo "  [ ] Review UFW firewall rules:   sudo ufw status"
-    echo "  [ ] Enable automatic OS updates: sudo dpkg-reconfigure unattended-upgrades"
+    # Same detection as the security report in odoo-manage: package installed and enabled
+    local auto_upd=""
+    auto_upd=$(apt-config dump 2>/dev/null | sed -nE 's/^APT::Periodic::Unattended-Upgrade "([0-9]+)";/\1/p' | tail -n 1) || true
+    if ! dpkg -s unattended-upgrades >/dev/null 2>&1; then
+        echo "  [ ] Enable automatic OS updates: sudo apt install unattended-upgrades"
+    elif [[ "${auto_upd:-0}" == 0 ]]; then
+        echo "  [ ] Enable automatic OS updates: sudo dpkg-reconfigure -plow unattended-upgrades"
+    else
+        echo "  [✓] Automatic OS updates:        on (unattended-upgrades)"
+    fi
     echo "  [✓] Log rotation configured:     /etc/logrotate.d/${OE_USER}-odoo"
     echo ""
     echo "  ─────────────────────────────────────────────────────────────────"
@@ -2053,7 +2169,8 @@ execute_installation() {
     box_line "  3. If this output was saved to a file (e.g. | tee),"
     box_line "     delete that file - it contains the password."
     box_line ""
-    box_line "The password is also saved in (root-only): $SECRETS_FILE"
+    box_line "The password is also saved in this root-only file:"
+    box_line "  $SECRETS_FILE"
     box_line ""
     box_bottom
     echo ""
@@ -2086,6 +2203,7 @@ execute_installation() {
 main() {
     # Must run as root
     if [[ "$EUID" -ne 0 ]]; then
+        ERROR_SHOWN=true
         echo -e "${RED}[✖ ERROR]${NC} Please run as root: sudo $0 $*"
         exit 1
     fi

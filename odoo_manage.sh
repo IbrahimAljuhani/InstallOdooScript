@@ -2,13 +2,13 @@
 ################################################################################
 # Odoo Instance Manager
 # Author: Ibrahim Aljuhani
-# Version: 3.2.0
+# Version: 3.3.0
 # Companion of install_odoo.sh / delete_odoo.sh (instances created by them)
 # Modes: interactive numbered menu (no arguments) | direct commands (cron/CI)
 ################################################################################
 set -euo pipefail
 
-TOOL_VERSION="3.2.0"
+TOOL_VERSION="3.3.0"
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Colors & output helpers
@@ -412,10 +412,92 @@ cmd_health() {
         if (( errs == 0 )); then row_ok "Recent log errors" "none in the last 2000 lines"
         else
             row_warn "Recent log errors" "$errs in the last 2000 lines (latest below)"
-            tail -n 2000 "$lf" | grep -E ' (ERROR|CRITICAL) ' | tail -n 3 | cut -c1-160 | sed 's/^/        /'
+            tail -n 2000 "$lf" | grep -E ' (ERROR|CRITICAL) ' | tail -n 3 | tr -d '\000-\010\013-\037\177' | cut -c1-160 | sed 's/^/        /'
+            echo "        All of them: sudo odoo-manage logs --instance $u --errors"
         fi
     fi
     echo ""
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Logs
+# ─────────────────────────────────────────────────────────────────────────────
+# Log lines can contain text sent by visitors (request paths), so control
+# characters are removed before anything is printed.
+cmd_logs() {   # cmd_logs <instance> <errors:true|false> [lines]
+    local u="$1" errors="$2" lines="${3:-}" lf py
+    require_instance "$u"
+    lf=$(conf_get "$u" logfile)
+    [[ -n "$lf" && -f "$lf" ]] || print_error "No log file for '$u' (logfile in $(conf_file "$u"))."
+    if ! $errors; then
+        lines="${lines:-100}"
+        [[ "$lines" =~ ^[0-9]+$ ]] && (( lines >= 1 && lines <= 1000000 )) || print_error "--lines must be a number from 1 to 1000000."
+        tail -n "$lines" "$lf" | tr -d '\000-\010\013-\037\177'
+        return 0
+    fi
+    lines="${lines:-5000}"
+    [[ "$lines" =~ ^[0-9]+$ ]] && (( lines >= 1 && lines <= 1000000 )) || print_error "--lines must be a number from 1 to 1000000."
+    print_section "Log errors — $u (last $lines lines of $lf)"
+
+    py=$(cat <<'PY'
+import os, re, sys
+G, Y, R, B, D, N = (os.environ.get(k, "") for k in ("C_G", "C_Y", "C_R", "C_B", "C_D", "C_N"))
+scanned, lf, inst = sys.argv[1], sys.argv[2], sys.argv[3]
+HEAD = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ \d+ (\w+) (\S+) (\S+?): ?(.*)$")
+MAX_GROUPS, TB_LINES = 10, 14
+
+def clean(s):
+    return "".join(c for c in s if c >= " " and c != "\x7f" and not "\x80" <= c <= "\x9f")
+
+entries, cur = [], None
+for raw in sys.stdin.buffer:
+    line = clean(raw.decode("utf-8", "replace").rstrip("\r\n"))
+    m = HEAD.match(line)
+    if m:
+        cur = None
+        when, level, db, logger, msg = m.groups()
+        if level in ("ERROR", "CRITICAL"):
+            cur = {"when": when, "level": level, "db": db, "logger": logger, "msg": msg, "tb": []}
+            entries.append(cur)
+    elif cur is not None and line.strip():
+        cur["tb"].append(line)
+
+if not entries:
+    print(f"  {G}✅{N} No errors in the last {scanned} lines.")
+    print(f"     To look further back: sudo odoo-manage logs --instance {inst} --errors --lines 50000")
+    sys.exit(0)
+
+# Same error = same level, logger and message once numbers are ignored
+groups = {}
+for e in entries:
+    key = (e["level"], e["logger"], re.sub(r"\d+", "#", e["msg"]))
+    g = groups.setdefault(key, {"n": 0, "first": e["when"], "last": None, "dbs": set()})
+    g["n"] += 1; g["last"] = e; g["dbs"].add(e["db"])
+order = sorted(groups.values(), key=lambda g: g["last"]["when"])
+print(f"  {len(entries)} error(s) of {len(groups)} kind(s). Oldest first; the newest is at the bottom.")
+if len(order) > MAX_GROUPS:
+    print(f"  {D}Showing the {MAX_GROUPS} most recent kinds; {len(order) - MAX_GROUPS} older kind(s) hidden.{N}")
+    order = order[-MAX_GROUPS:]
+print()
+for g in order:
+    e = g["last"]
+    dbs = ", ".join(sorted(d for d in g["dbs"] if d != "?")) or "no database"
+    times = f"at {e['when']}" if g["n"] == 1 else f"x{g['n']}, last at {e['when']} (first {g['first']})"
+    print(f"  {R}❌ {e['level']}{N} {times} · {dbs}")
+    print(f"     {B}{e['logger']}{N}: {e['msg']}")
+    tb = e["tb"]
+    if len(tb) > TB_LINES:
+        print(f"     {D}… {len(tb) - TB_LINES} traceback line(s) hidden; the end shows the cause …{N}")
+        tb = tb[-TB_LINES:]
+    for t in tb:
+        print(f"     {D}{t}{N}")
+    print()
+print(f"  {D}Full log: sudo tail -n 200 {lf}{N}")
+PY
+)
+    tail -n "$lines" "$lf" | C_G="$(printf '%b' "$GREEN")" C_Y="$(printf '%b' "$YELLOW")" C_R="$(printf '%b' "$RED")" \
+        C_B="$(printf '%b' "$BOLD")" C_D="$(printf '%b' "$DIM")" C_N="$(printf '%b' "$NC")" \
+        python3 -I -c "$py" "$lines" "$lf" "$u" || print_error "Could not read the log."
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -842,7 +924,7 @@ cmd_import() {
 
     if [[ "$kind" == zip ]]; then
         print_step "Reading $(basename "$file")..."
-        info=$(python3 - "$file" <<'PY'
+        info=$(python3 -I - "$file" <<'PY'
 import json, sys, zipfile
 try:
     z = zipfile.ZipFile(sys.argv[1])
@@ -899,7 +981,7 @@ PY
         tmp=$(mktemp -d "$BACKUP_ROOT/.import_XXXXXX")
         CLEANUP_PATHS+=("$tmp")
         print_step "Unpacking ($(human_size "$total"))..."
-        python3 - "$file" "$tmp" <<'PY' || print_error "Could not unpack $file."
+        python3 -I - "$file" "$tmp" <<'PY' || print_error "Could not unpack $file."
 import os, sys, zipfile
 src, dest = sys.argv[1], os.path.realpath(sys.argv[2])
 with zipfile.ZipFile(src) as z:
@@ -965,7 +1047,7 @@ cmd_export() {
     pgv=$(psql_pg "SHOW server_version" | awk '{print $1}')
 
     print_step "Writing the .zip (filestore $(human_size "$fsize"))..."
-    python3 - "$out" "$tmp" "$fs" "$db" "$ver" "$pgv" <<'PY' || print_error "Could not write $out."
+    python3 -I - "$out" "$tmp" "$fs" "$db" "$ver" "$pgv" <<'PY' || print_error "Could not write $out."
 import json, os, sys, zipfile
 out, tmp, fs, db, ver, pgv = sys.argv[1:7]
 mods = {}
@@ -1169,31 +1251,45 @@ pip_requirements() {   # pip_requirements <inst> [setsid]  (setsid: immune to Ct
     return "$rc"
 }
 
-# odoo_update_db <inst> <db> <modules|all> → 0 = updated.
+# odoo_update_db <inst> <db> <modules|all> [-i] → 0 = updated (or installed with -i).
 # Odoo exits non-zero when the update fails (it rolls back its own transaction).
 odoo_update_db() {
-    local u="$1" db="$2" mods="$3" lf pos=0 rc=0 errs=""
+    local u="$1" db="$2" mods="$3" flag="${4:--u}" lf pos=0 rc=0 errs="" what="Updating"
+    [[ "$flag" == -i ]] && what="Installing"
     lf=$(conf_get "$u" logfile)
     if [[ -n "$lf" && -f "$lf" ]]; then pos=$(stat -c %s "$lf"); fi
-    print_step "Updating '$mods' in '$db' (can take several minutes)..."
-    odoo_bin "$u" -c "$(conf_file "$u")" -d "$db" -u "$mods" \
+    print_step "$what '$mods' in '$db' (can take several minutes)..."
+    odoo_bin "$u" -c "$(conf_file "$u")" -d "$db" "$flag" "$mods" \
         --stop-after-init --workers 0 --no-http --log-level=warn || rc=$?
     if [[ -n "$lf" && -f "$lf" ]]; then
-        errs=$(tail -c +$((pos + 1)) "$lf" | grep -E ' (ERROR|CRITICAL) ' | tail -n 8 | cut -c1-220 || true)
+        errs=$(tail -c +$((pos + 1)) "$lf" | grep -E ' (ERROR|CRITICAL) ' | tail -n 8 | tr -d '\000-\010\013-\037\177' | cut -c1-220 || true)
     fi
     if (( rc == 130 || rc == 143 )); then
-        print_warn "Update of '$db' interrupted."
+        print_warn "$what in '$db' interrupted."
         return 1
     elif (( rc != 0 )); then
-        print_warn "Odoo stopped with an error (exit $rc) while updating '$db'."
+        print_warn "Odoo stopped with an error (exit $rc) in '$db'."
         if [[ -n "$errs" ]]; then sed 's/^/      /' <<< "$errs"; fi
         return 1
     fi
+    if [[ "$flag" == -i ]]; then
+        # Odoo ends without an error when a module cannot be installed (for
+        # example a missing dependency): check that each one really is installed.
+        local m st
+        for m in ${mods//,/ }; do
+            st=$(sudo -u postgres psql -d "$db" -tAc "SELECT state FROM ir_module_module WHERE name = $(pg_lit "$m")" 2>/dev/null || true)
+            if [[ "$st" != installed ]]; then
+                print_warn "'$m' was not installed in '$db' (state: ${st:-unknown})."
+                if [[ -n "$errs" ]]; then sed 's/^/      /' <<< "$errs"; fi
+                return 1
+            fi
+        done
+    fi
     if [[ -n "$errs" ]]; then
-        print_warn "'$db' updated, but Odoo logged errors — check them:"
+        print_warn "'$db' done, but Odoo logged errors — check them:"
         sed 's/^/      /' <<< "$errs"
     else
-        print_info "'$db' updated."
+        print_info "'$db' done."
     fi
     return 0
 }
@@ -1378,6 +1474,363 @@ cmd_update_odoo() {
     if [[ ${#UPD_BKS[@]} -gt 0 ]]; then echo "    Backups taken before the update: ${UPD_BKS[*]}"; fi
 }
 
+# ─── Modules from odoo-addons (optional) ─────────────────────────────────────
+# The project's own module repository (https://github.com/IbrahimAljuhani/odoo-addons),
+# one branch per Odoo version. It is optional: nothing is downloaded until the
+# user opens this list, and nothing is installed until they choose a module.
+# - The branch is cloned (as the instance user) into /<inst>/custom/odoo-addons.
+# - Listing only fetches: the code Odoo runs changes only during an install or an
+#   update, which back up the databases first and roll back if anything fails.
+# - Manifests are read as data (ast.literal_eval), never executed.
+ADDONS_URL="${ODOO_MANAGE_ADDONS_URL:-https://github.com/IbrahimAljuhani/odoo-addons.git}"
+ADDONS_PICK_FILE=""
+addons_dir() { echo "/$1/custom/odoo-addons"; }
+addons_git() { local u="$1"; shift; sudo -u "$u" git -C "$(addons_dir "$u")" "$@"; }
+
+# addons_fetch <inst>: clone the first time, then fetch the version branch into
+# FETCH_HEAD. The files Odoo uses are not changed.
+addons_fetch() {
+    local u="$1" v d
+    v=$(inst_version "$u")
+    [[ "$v" =~ ^[0-9]+\.0$ ]] || print_error "Unknown Odoo version for '$u'."
+    d=$(addons_dir "$u")
+    print_step "Reading odoo-addons (branch $v)..."
+    if [ ! -d "$d/.git" ]; then
+        [ ! -e "$d" ] || print_error "$d exists but is not a copy of odoo-addons — move it away first."
+        sudo -u "$u" mkdir -p "/$u/custom"
+        if ! sudo -u "$u" git clone --quiet --depth 1 --branch "$v" "$ADDONS_URL" "$d" 2>/dev/null; then
+            rm -rf "$d"
+            print_error "Could not download branch $v of odoo-addons (no internet, or no modules for Odoo $v yet). Nothing was changed."
+        fi
+    fi
+    # Always read from ADDONS_URL, even if the copy was cloned from another address.
+    addons_git "$u" remote set-url origin "$ADDONS_URL" 2>/dev/null || true
+    addons_git "$u" fetch --quiet --depth 1 origin "$v" 2>/dev/null \
+        || print_error "Could not reach odoo-addons on GitHub (git fetch failed). Nothing was changed."
+}
+
+# addons_catalog <inst> <ref>: one line per module at <ref>:
+#   name, version, title, summary, installable (1/0), python deps, programs
+#   separated by \x1f (unit separator): never collapsed, unlike tabs, when a field is empty
+addons_catalog() {
+    local u="$1" ref="$2" m py
+    py=$(cat <<'PY'
+import ast, sys
+def clean(s, n):
+    s = s if isinstance(s, str) else ""
+    s = "".join(c if c >= " " and c != "\x7f" and not "\x80" <= c <= "\x9f" else " " for c in s)
+    return " ".join(s.split())[:n]
+blocks = sys.stdin.read().split("\n@@MODULE@@ ")[1:]
+for b in blocks:
+    name, _, text = b.partition("\n")
+    try:
+        m = ast.literal_eval(text)
+        assert isinstance(m, dict)
+    except Exception:
+        continue
+    ext = m.get("external_dependencies") if isinstance(m.get("external_dependencies"), dict) else {}
+    lst = lambda v: ",".join(clean(x, 40) for x in v if isinstance(x, str)) if isinstance(v, list) else ""
+    print("\x1f".join([name, clean(m.get("version"), 20), clean(m.get("name"), 60) or name,
+                     clean(m.get("summary"), 110), "1" if m.get("installable", True) else "0",
+                     lst(ext.get("python")), lst(ext.get("bin"))]))
+PY
+)
+    while IFS= read -r m; do
+        [[ "$m" =~ ^[a-z0-9_]+$ ]] || continue
+        if addons_git "$u" cat-file -e "$ref:$m/__manifest__.py" 2>/dev/null; then
+            printf '\n@@MODULE@@ %s\n' "$m"
+            addons_git "$u" show "$ref:$m/__manifest__.py" 2>/dev/null | head -c 65536 || true
+        fi
+    done < <(addons_git "$u" ls-tree -d --name-only "$ref" 2>/dev/null || true) | python3 -I -c "$py"
+}
+
+# addons_state <db> <module…>: "name|state" lines for the given modules in one database
+addons_state() {
+    local db="$1"; shift
+    local m list=""
+    for m in "$@"; do list+="${list:+,}$(pg_lit "$m")"; done
+    [[ -n "$list" ]] || return 0
+    sudo -u postgres psql -d "$db" -tAc "SELECT name || '|' || state FROM ir_module_module WHERE name IN ($list)" 2>/dev/null || true
+}
+
+# addons_installed <inst> <module…>: "db|module" for every database where one is installed
+addons_installed() {
+    local u="$1" db l; shift
+    while IFS= read -r db; do
+        [[ -n "$db" ]] || continue
+        while IFS= read -r l; do
+            if [[ "$l" == *"|installed" || "$l" == *"|to upgrade" ]]; then echo "$db|${l%%|*}"; fi
+        done < <(addons_state "$db" "$@")
+    done < <(list_instance_dbs "$u")
+    return 0
+}
+
+# cmd_addons_list <inst>: show the modules for this instance's Odoo version.
+# Sets nothing; when ADDONS_PICK_FILE is set, the names are written there (menu).
+cmd_addons_list() {
+    local u="$1" ref=FETCH_HEAD cat=() line name ver title summ inst pydeps bins i=0 where upd head new
+    require_instance "$u"
+    print_section "Modules from odoo-addons — $u (Odoo $(inst_version "$u"))"
+    echo -e "  ${DIM}Optional open-source modules by the author of this tool. Nothing is installed unless you choose it.${NC}"
+    addons_fetch "$u"
+    mapfile -t cat < <(addons_catalog "$u" "$ref")
+    if [[ ${#cat[@]} -eq 0 ]]; then
+        print_info "No modules for Odoo $(inst_version "$u") yet. See https://github.com/IbrahimAljuhani/odoo-addons"
+        return 0
+    fi
+    head=$(addons_git "$u" rev-parse HEAD); new=$(addons_git "$u" rev-parse "$ref")
+    local names=()
+    for line in "${cat[@]}"; do names+=("${line%%$'\x1f'*}"); done
+    declare -A at=()
+    while IFS='|' read -r where name; do
+        if [[ -n "$name" ]]; then at["$name"]+="${at[$name]:+, }$where"; fi
+    done < <(addons_installed "$u" "${names[@]}")
+    echo ""
+    for line in "${cat[@]}"; do
+        IFS=$'\x1f' read -r name ver title summ inst pydeps bins <<< "$line"
+        i=$((i + 1))
+        printf "  ${BOLD}%2d) %s${NC}  ${DIM}%s  v%s${NC}\n" "$i" "$title" "$name" "${ver:-?}"
+        [[ -z "$summ" ]] || echo "      $summ"
+        if [[ "$inst" != 1 ]]; then echo -e "      ${YELLOW}Not installable on this version yet.${NC}"
+        elif [[ -n "${at[$name]:-}" ]]; then
+            upd=""
+            if [[ "$head" != "$new" ]] && ! addons_git "$u" diff --quiet "$head" "$new" -- "$name" 2>/dev/null; then upd="  ${YELLOW}(update available)${NC}"; fi
+            echo -e "      ${GREEN}Installed in: ${at[$name]}${NC}$upd"
+        else echo "      Not installed"; fi
+        [[ -z "$pydeps$bins" ]] || echo -e "      ${DIM}Needs: ${pydeps:+Python $pydeps }${bins:+programs $bins}${NC}"
+    done
+    echo ""
+    echo "  Install:  sudo odoo-manage addons --instance $u --install NAME[,NAME] (--db DB | --all)"
+    echo "  Update:   sudo odoo-manage addons --instance $u --update"
+    if [[ -n "${ADDONS_PICK_FILE:-}" ]]; then printf '%s\n' "${names[@]}" > "$ADDONS_PICK_FILE"; fi
+    log_action "$u" "addons list"
+}
+
+# addons_path_ensure <inst>: add /<inst>/custom/odoo-addons to addons_path (once)
+addons_path_ensure() {
+    local u="$1" d cur
+    d=$(addons_dir "$u"); cur=$(conf_get "$u" addons_path)
+    [[ ",${cur// /}," == *",$d,"* ]] && return 0
+    conf_set "$u" addons_path "${cur:+$cur,}$d"
+    rm -f "$(conf_file "$u").bak"
+    print_info "Added $d to addons_path."
+}
+
+# addons_need_check <inst> <catalog line>: the module's Python packages and programs exist
+addons_need_check() {
+    local u="$1" name pydeps bins x
+    IFS=$'\x1f' read -r name _ _ _ _ pydeps bins <<< "$2"
+    for x in ${pydeps//,/ }; do
+        [[ "$x" =~ ^[A-Za-z0-9_.]+$ ]] || print_error "'$name' needs an unusual Python package name ('$x') — install it by hand."
+        sudo -u "$u" "/$u/venv/bin/python" -I -c "import $x" 2>/dev/null \
+            || print_error "'$name' needs the Python package '$x'. Install it first: sudo -u $u /$u/venv/bin/pip install $x — nothing was changed."
+    done
+    for x in ${bins//,/ }; do
+        command -v "$x" >/dev/null 2>&1 || print_error "'$name' needs the program '$x' on the server (apt install …) — nothing was changed."
+    done
+    return 0
+}
+
+# cmd_addons_install <inst> <names> <db|--all>
+cmd_addons_install() {
+    local u="$1" mods="$2" target="$3" cat=() line m db head new found l was_active=false moved=false i
+    local -A todo=()
+    require_instance "$u"
+    mods=$(tr -d ' ' <<< "$mods")
+    [[ "$mods" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]] || print_error "Give the module names separated by commas (e.g. --install name1,name2)."
+    if [[ "$target" == --all ]]; then
+        mapfile -t UPD_DBS < <(list_instance_dbs "$u")
+        [[ -n "${UPD_DBS[0]:-}" ]] || UPD_DBS=()
+    else
+        [[ -n "$target" && "$(db_owner "$target")" == "$u" ]] || print_error "Database '$target' does not belong to instance '$u'."
+        UPD_DBS=("$target")
+    fi
+    [[ ${#UPD_DBS[@]} -gt 0 ]] || print_error "Instance '$u' has no databases — create one first."
+
+    print_section "Install modules from odoo-addons — $u"
+    addons_fetch "$u"
+    mapfile -t cat < <(addons_catalog "$u" FETCH_HEAD)
+    for m in ${mods//,/ }; do
+        found=""
+        for line in "${cat[@]}"; do
+            if [[ "${line%%$'\x1f'*}" == "$m" ]]; then found="$line"; fi
+        done
+        [[ -n "$found" ]] || print_error "'$m' is not in odoo-addons for Odoo $(inst_version "$u") (see: sudo odoo-manage addons --instance $u)."
+        IFS=$'\x1f' read -r _ _ _ _ l _ _ <<< "$found"
+        [[ "$l" == 1 ]] || print_error "'$m' is not installable on Odoo $(inst_version "$u") yet."
+        addons_need_check "$u" "$found"
+    done
+
+    # Only the databases where a chosen module is missing; each gets only its missing ones.
+    local dbs=()
+    for db in "${UPD_DBS[@]}"; do
+        local miss=""
+        declare -A st=()
+        while IFS='|' read -r m l; do
+            if [[ -n "$m" ]]; then st["$m"]="$l"; fi
+        done < <(addons_state "$db" ${mods//,/ })
+        for m in ${mods//,/ }; do
+            [[ "${st[$m]:-}" == installed ]] || miss+="${miss:+,}$m"
+        done
+        unset st
+        if [[ -n "$miss" ]]; then dbs+=("$db"); todo["$db"]="$miss"
+        else print_info "Already installed in '$db' — skipped."; fi
+    done
+    if [[ ${#dbs[@]} -eq 0 ]]; then print_info "Nothing to install."; return 0; fi
+    UPD_DBS=("${dbs[@]}")
+
+    # The files on disk follow the newest version of the branch. If modules from
+    # odoo-addons are already installed and changed, they must be updated first.
+    head=$(addons_git "$u" rev-parse HEAD); new=$(addons_git "$u" rev-parse FETCH_HEAD)
+    if [[ "$head" != "$new" ]]; then
+        local names=() changed=""
+        for line in "${cat[@]}"; do names+=("${line%%$'\x1f'*}"); done
+        while IFS='|' read -r db m; do
+            [[ -n "$m" ]] || continue
+            addons_git "$u" diff --quiet "$head" "$new" -- "$m" 2>/dev/null || changed+=" $m"
+        done < <(addons_installed "$u" "${names[@]}")
+        [[ -z "$changed" ]] || print_error "Installed modules from odoo-addons have a new version:${changed}. Update them first: sudo odoo-manage addons --instance $u --update"
+        moved=true
+    fi
+
+    for db in "${UPD_DBS[@]}"; do row_info "$db" "install: ${todo[$db]}"; done
+    echo ""
+    update_backups "$u"
+    update_guard_on
+    if svc_active "$u"; then was_active=true; service_stop "$u"; fi
+    if $moved; then addons_git "$u" reset --quiet --hard "$new"; fi
+    addons_path_ensure "$u"
+    for i in "${!UPD_DBS[@]}"; do
+        if ! odoo_update_db "$u" "${UPD_DBS[i]}" "${todo[${UPD_DBS[i]}]}" -i; then
+            if $moved; then addons_git "$u" reset --quiet --hard "$head" || true; fi
+            update_rollback "$u" "" false $((i + 1)) "$was_active"
+            print_error "Install failed in '${UPD_DBS[i]}' — database(s) restored from the backups taken just before."
+        fi
+    done
+    if $was_active; then
+        systemctl start "${u}-server" || true
+        if ! wait_active "$u" || ! wait_http "$u"; then
+            if $moved; then addons_git "$u" reset --quiet --hard "$head" || true; fi
+            update_rollback "$u" "" false "${#UPD_DBS[@]}" true
+            print_error "Odoo did not start after the install — database(s) restored from the backups."
+        fi
+        print_info "Service ${u}-server is running and answering."
+    fi
+    trap - INT TERM
+    log_action "$u" "addons install $mods dbs=${UPD_DBS[*]} commit=${new:0:10}"
+    print_info "Installed ($mods) in: ${UPD_DBS[*]}. You find them in Odoo under Apps."
+    echo "    Backups taken before the install: ${UPD_BKS[*]}"
+}
+
+# cmd_addons_update <inst> <apply:true|false>: bring the modules from odoo-addons
+# to the newest version of the branch and update them where they are installed.
+cmd_addons_update() {
+    local u="$1" apply="$2" head new d m db line cat=() names=() changed=() gone="" was_active=false i
+    local -A todo=()
+    require_instance "$u"
+    d=$(addons_dir "$u")
+    [ -d "$d/.git" ] || { print_info "odoo-addons is not used on '$u' — nothing to update."; return 0; }
+    print_section "Update modules from odoo-addons — $u"
+    addons_fetch "$u"
+    head=$(addons_git "$u" rev-parse HEAD); new=$(addons_git "$u" rev-parse FETCH_HEAD)
+    if [[ "$head" == "$new" ]]; then print_info "Already up to date (${head:0:10})."; return 0; fi
+
+    mapfile -t cat < <(addons_catalog "$u" "$new")
+    for line in "${cat[@]}"; do names+=("${line%%$'\x1f'*}"); done
+    # Modules on disk now (old version), including ones removed from the branch
+    while IFS= read -r m; do
+        [[ "$m" =~ ^[a-z0-9_]+$ && -f "$d/$m/__manifest__.py" ]] || continue
+        if [[ " ${names[*]} " != *" $m "* ]]; then names+=("$m"); gone+=" $m"; fi
+    done < <(ls -1 "$d")
+    while IFS='|' read -r db m; do
+        [[ -n "$m" ]] || continue
+        [[ " $gone " != *" $m "* ]] || print_error "'$m' was removed from odoo-addons but is installed in '$db'. Uninstall it in Odoo (Apps) first — nothing was changed."
+        if ! addons_git "$u" diff --quiet "$head" "$new" -- "$m" 2>/dev/null; then
+            todo["$db"]+="${todo[$db]:+,}$m"
+        fi
+    done < <(addons_installed "$u" "${names[@]}")
+
+    row_info "On the server" "${head:0:10}  ($(addons_git "$u" log -1 --format=%cd --date=format:'%Y-%m-%d' "$head"))"
+    row_info "Available" "${new:0:10}  ($(addons_git "$u" log -1 --format=%cd --date=format:'%Y-%m-%d' "$new"))"
+    mapfile -t changed < <(addons_git "$u" diff --name-only "$head" "$new" | cut -d/ -f1 | sort -u | grep -E '^[a-z0-9_]+$' || true)
+    row_info "Changed modules" "${changed[*]:-none}"
+    UPD_DBS=("${!todo[@]}")
+    if [[ ${#UPD_DBS[@]} -eq 0 ]]; then
+        row_info "Databases" "none uses a changed module — only the files are updated"
+    else
+        for db in "${UPD_DBS[@]}"; do row_info "$db" "update: ${todo[$db]} (backed up first)"; done
+    fi
+    for line in "${cat[@]}"; do
+        if [[ " ${changed[*]} " == *" ${line%%$'\x1f'*} "* ]]; then addons_need_check "$u" "$line"; fi
+    done
+    echo ""
+    if ! $apply; then
+        if $INTERACTIVE; then
+            ask_yes_no "Update now?$([[ ${#UPD_DBS[@]} -gt 0 ]] && echo ' The service stops during the update.')" n || return 0
+        else
+            echo "  Apply with:  sudo odoo-manage addons --instance $u --update --yes"
+            return 0
+        fi
+    fi
+
+    if [[ ${#UPD_DBS[@]} -eq 0 ]]; then
+        addons_git "$u" reset --quiet --hard "$new"
+        log_action "$u" "addons update files ${head:0:10} -> ${new:0:10}"
+        print_info "odoo-addons files updated to ${new:0:10}. No database needed an update."
+        return 0
+    fi
+    update_backups "$u"
+    update_guard_on
+    if svc_active "$u"; then was_active=true; service_stop "$u"; fi
+    addons_git "$u" reset --quiet --hard "$new"
+    for i in "${!UPD_DBS[@]}"; do
+        if ! odoo_update_db "$u" "${UPD_DBS[i]}" "${todo[${UPD_DBS[i]}]}"; then
+            addons_git "$u" reset --quiet --hard "$head" || true
+            update_rollback "$u" "" false $((i + 1)) "$was_active"
+            print_error "Update failed in '${UPD_DBS[i]}' — modules back at ${head:0:10}, database(s) restored from the backups."
+        fi
+    done
+    if $was_active; then
+        systemctl start "${u}-server" || true
+        if ! wait_active "$u" || ! wait_http "$u"; then
+            addons_git "$u" reset --quiet --hard "$head" || true
+            update_rollback "$u" "" false "${#UPD_DBS[@]}" true
+            print_error "Odoo did not start after the update — modules back at ${head:0:10}, database(s) restored."
+        fi
+        print_info "Service ${u}-server is running and answering."
+    fi
+    trap - INT TERM
+    log_action "$u" "addons update ${head:0:10} -> ${new:0:10} dbs=${UPD_DBS[*]}"
+    print_info "Modules from odoo-addons updated to ${new:0:10} in: ${UPD_DBS[*]}"
+    echo "    Backups taken before the update: ${UPD_BKS[*]}"
+}
+
+# Menu: list, then pick by number or name, then the database(s)
+menu_addons() {
+    local names=() sel m mods="" n
+    ADDONS_PICK_FILE=$(mktemp)
+    run_action cmd_addons_list "$CUR"
+    mapfile -t names < "$ADDONS_PICK_FILE"; rm -f "$ADDONS_PICK_FILE"; ADDONS_PICK_FILE=""
+    [[ $LAST_RC -eq 0 && ${#names[@]} -gt 0 ]] || return 0
+    read -rp "  Numbers or names to install, comma-separated (Enter to go back): " sel || sel=""
+    sel=$(tr -d ' ' <<< "$sel")
+    [[ -n "$sel" ]] || return 0
+    for m in ${sel//,/ }; do
+        if [[ "$m" =~ ^[0-9]+$ ]]; then
+            (( m >= 1 && m <= ${#names[@]} )) || { print_warn "No module number $m."; return 0; }
+            m="${names[$((m - 1))]}"
+        fi
+        mods+="${mods:+,}$m"
+    done
+    echo "    a) All databases of '$CUR'   o) One database"
+    read -rp "  Choice [o]: " n || n=""
+    if [[ "${n:-o}" == a ]]; then PICKED_DB="--all"
+    else PICKED_DB=""; pick_db || return 0; fi
+    if ask_yes_no "Install '$mods' in $([[ "$PICKED_DB" == --all ]] && echo 'all databases' || echo "'$PICKED_DB'")? Backed up first; the service stops during the install." n; then
+        run_action cmd_addons_install "$CUR" "$mods" "$PICKED_DB"
+    fi
+}
+
 # ═════════════════════════════════════════════════════════════════════════════
 #  6) SECURITY
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1393,7 +1846,8 @@ cmd_security_report() {
 
     v=$(conf_get "$u" admin_passwd)
     if [[ -z "$v" || "$v" == "admin" ]]; then row_bad "Master password" "default / empty"
-    elif [[ "$v" == \$pbkdf2* || ${#v} -ge 16 ]]; then row_ok "Master password" "set (strong)"
+    elif is_hashed "$v"; then row_ok "Master password" "set, stored hashed"
+    elif (( ${#v} >= 16 )); then row_warn "Master password" "stored in plain text — sudo odoo-manage master-password --instance $u --hash"
     else row_warn "Master password" "short — change it (menu 6 → 4)"; fi
 
     v=$(conf_get "$u" list_db | tr '[:upper:]' '[:lower:]')
@@ -1414,6 +1868,7 @@ cmd_security_report() {
         else row_warn "Nginx version" "exposed (server_tokens)"; fi
         dom=$(inst_domain "$u")
         if [[ -n "$(inst_cert "$u")" ]]; then row_ok "HTTPS" "enabled ($dom)"; else row_warn "HTTPS" "not enabled"; fi
+        cmd_login_limit "$u" status
     else
         row_warn "Odoo port exposure" "direct on $iface:$(conf_get "$u" http_port), no Nginx/TLS"
     fi
@@ -1502,7 +1957,155 @@ server_security_rows() {
 
     tz=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo '?')
     row_info "Timezone" "$tz (backup times and logs use it)"
+    echo ""
+    row_info "Odoo security alerts" "check with: sudo odoo-manage alerts (reads odoo.ia.sa)"
     return 0
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Security alerts — news.json from the project website
+# ─────────────────────────────────────────────────────────────────────────────
+# Fetched only when the user runs `alerts` (never by status, cron or timers).
+# The file is read as data and never executed; its texts are stripped of control
+# characters, and the fix shown is built here, not taken from the file.
+NEWS_URL="${ODOO_MANAGE_NEWS_URL:-https://odoo.ia.sa/news.json}"
+
+cmd_alerts() {   # cmd_alerts [instance]
+    local only="${1:-}" u json py pairs=() insts=()
+    if [[ -n "$only" ]]; then require_instance "$only"; insts=("$only")
+    else mapfile -t insts < <(detect_instances); fi
+    # name=version=time of the newest commit in the instance's Odoo source
+    # (compared with the alert's fixed_in to tell whether the fix is in).
+    for u in "${insts[@]}"; do
+        pairs+=("$u=$(inst_version "$u")=$(sudo -u "$u" git -C "/$u/${u}-server" log -1 --format=%ct 2>/dev/null || true)")
+    done
+
+    print_section "Odoo security alerts — odoo.ia.sa"
+    print_step "Reading $NEWS_URL (nothing about this server is sent)..."
+    json=$(curl -fsSL --proto '=https,file' --proto-redir '=https' --max-time 20 --max-filesize 1000000 "$NEWS_URL") \
+        || print_error "Could not read the alerts (no internet?). Nothing was changed. Read them at https://odoo.ia.sa/en/news/"
+    echo ""
+
+    py=$(cat <<'PY'
+import json, os, sys, textwrap
+from datetime import datetime, timedelta, timezone
+today = sys.argv[1]
+insts = []
+for a in sys.argv[2:]:
+    n, v, t = (a.split("=", 2) + ["", ""])[:3]
+    insts.append((n, v, int(t) if t.isdigit() else None))
+
+def fix_time(s):
+    # fixed_in value: "YYYY-MM-DDTHH:MM:SSZ" (time the fix reached the branch),
+    # or "YYYY-MM-DD" (then only code from the next day on counts as fixed).
+    s = clean(s, 30)
+    try:
+        if len(s) == 10:
+            d = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1)
+        else:
+            d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            d = d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+        return d.timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+def day(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+G, Y, R, B, D, N = (os.environ.get(k, "") for k in ("C_G", "C_Y", "C_R", "C_B", "C_D", "C_N"))
+SITE = "https://odoo.ia.sa/"
+
+def clean(s, n=400):
+    # Texts come from the network: drop control characters (terminal escapes)
+    s = s if isinstance(s, str) else ""
+    s = "".join(c for c in s if c >= " " and c != "\x7f" and not "\x80" <= c <= "\x9f")
+    return s[:n]
+
+def en(v):
+    return clean(v.get("en") if isinstance(v, dict) else v)
+
+try:
+    items = json.load(sys.stdin)["items"]
+    assert isinstance(items, list)
+except Exception:
+    print(f"  {R}❌{N} The alerts file is not in the expected format. Nothing to show.")
+    print(f"     Read the alerts at {SITE}en/news/")
+    sys.exit(3)
+
+shown = hits = 0
+pad = " " * 6
+for it in items:
+    if not isinstance(it, dict) or it.get("type") not in ("security", "addon"):
+        continue
+    if it.get("status") != "active":
+        continue
+    exp = clean(it.get("expires"), 10)
+    if exp and exp < today:
+        continue
+    affected = it.get("odoo_affected")
+    fixed = it.get("fixed_in") if isinstance(it.get("fixed_in"), dict) else {}
+    patched, unknown = [], []
+    if isinstance(affected, list) and affected:
+        vers = sorted({clean(v, 10) for v in affected})
+        mine = []
+        for n, v, t in insts:
+            if v not in vers:
+                continue
+            ft = fix_time(fixed.get(v)) if v in fixed else None
+            if ft is not None and t is not None and t >= ft:
+                patched.append((n, v, t))      # the instance's code is newer than the fix
+            else:
+                mine.append((n, v))
+                if ft is None:
+                    unknown.append(n)
+        icon = f"{R}❌{N}" if mine else f"{G}✅{N}"
+    else:
+        vers, mine, icon = [], None, f"{Y}⚠️ {N}"
+    meta = [clean(it.get("severity"), 10).upper() or "INFO"]
+    cves = [clean(c, 30) for c in (it.get("cves") or []) if isinstance(c, str)]
+    if cves:
+        meta.append(", ".join(cves))
+    if clean(it.get("date"), 10):
+        meta.append("published " + clean(it.get("date"), 10))
+    url = en(it.get("url"))
+    if not url.startswith(SITE):
+        url = SITE + "en/news/"
+
+    print(f"  {icon} {B}{en(it.get('title'))}{N}")
+    print(f"{pad}{' · '.join(meta)}")
+    summary = en(it.get("summary"))
+    if summary:
+        print(D + textwrap.fill(summary, 66, initial_indent=pad, subsequent_indent=pad) + N)
+    if mine is None:
+        print(f"{pad}Affects you only if you use the tool it names.")
+    else:
+        for n, v, t in patched:
+            print(f"{pad}{G}Fixed:{N}   {n} (Odoo {v}) — its Odoo code dates from {day(t)}, after the fix")
+        if mine:
+            hits += 1
+            print(f"{pad}{R}Affects:{N} " + ", ".join(f"{n} (Odoo {v})" for n, v in mine))
+            for n, _ in mine:
+                print(f"{pad}Fix:     sudo odoo-manage update-odoo --instance {n}   (shows what is new first)")
+            if unknown:
+                print(f"{pad}{D}No fix date published for this version yet, so updating is the safe choice.{N}")
+        elif not patched:
+            print(f"{pad}Does not affect your instances (it concerns Odoo {', '.join(vers)}).")
+    print(f"{pad}Details: {url}")
+    print()
+    shown += 1
+
+if shown == 0:
+    print(f"  {G}✅{N} No active security alerts.")
+elif hits:
+    print(f"  {R}{hits} alert(s) affect your instances.{N} Run the Fix command, read what it shows, then add --yes.")
+else:
+    print(f"  {G}✅{N} No active alert affects your Odoo versions.")
+PY
+)
+    printf '%s' "$json" | C_G="$(printf '%b' "$GREEN")" C_Y="$(printf '%b' "$YELLOW")" C_R="$(printf '%b' "$RED")" \
+        C_B="$(printf '%b' "$BOLD")" C_D="$(printf '%b' "$DIM")" C_N="$(printf '%b' "$NC")" \
+        python3 -I -c "$py" "$(date +%F)" "${pairs[@]}" \
+        || print_error "Could not read the alerts file."
+    log_action "${only:-all}" "alerts"
 }
 
 cmd_list_db() {   # cmd_list_db <instance> <on|off>
@@ -1537,11 +2140,52 @@ cmd_dbfilter() {  # cmd_dbfilter <instance> <regex|--clear>
     print_security "dbfilter for '$u': $([[ "$val" == --clear ]] && echo 'removed' || echo "$val")"
 }
 
-cmd_master_password() {
-    local u="$1" pw
+# The config keeps the master password hashed (pbkdf2-sha512, the format Odoo
+# writes itself when the password is changed in the database manager). Anyone
+# who can read the config then cannot read the password. The plain text stays
+# only in the root-only secrets file.
+# - It runs as the instance user, never as root: the venv belongs to that user, so
+#   root must not run code from it.
+# - The password goes through stdin, never the command line (visible in ps).
+HASH_PY='import sys
+from passlib.context import CryptContext
+pw = sys.stdin.read()
+ctx = CryptContext(schemes=["pbkdf2_sha512"], pbkdf2_sha512__rounds=600000)
+h = ctx.hash(pw)
+assert pw and ctx.verify(pw, h) and h.startswith("$pbkdf2-sha512$")
+print(h)'
+hash_master_password() {   # hash_master_password <instance> <plain> → prints the hash, or fails
+    local u="$1"
+    printf '%s' "$2" | sudo -u "$u" "/$u/venv/bin/python" -I -c "$HASH_PY" 2>/dev/null
+}
+is_hashed() { [[ "$1" == \$pbkdf2-sha512\$* ]]; }
+
+cmd_master_password() {   # cmd_master_password <instance> [hash]
+    local u="$1" only_hash="${2:-}" pw cur h
     require_instance "$u"
+    if [[ "$only_hash" == hash ]]; then
+        # Same password, stored hashed instead of in plain text.
+        cur=$(conf_get "$u" admin_passwd)
+        if is_hashed "$cur"; then print_info "The master password of '$u' is already stored hashed."; return 0; fi
+        [[ -n "$cur" && "$cur" != admin ]] || print_error "No master password set — generate one: sudo odoo-manage master-password --instance $u"
+        h=$(hash_master_password "$u" "$cur") || print_error "Could not hash the password (passlib missing in /$u/venv?) — nothing changed."
+        conf_set "$u" admin_passwd "$h"
+        rm -f "$(conf_file "$u").bak"   # the backup copy would keep the plain text
+        service_restart "$u"
+        log_action "$u" "master password hashed"
+        print_security "The master password of '$u' is now stored hashed. It is unchanged: keep using the one you have."
+        grep -qF "instance='$u'" "$SECRETS_FILE" 2>/dev/null \
+            || print_warn "It is not in $SECRETS_FILE — make sure you have it saved somewhere safe."
+        return 0
+    fi
     pw=$(gen_password)
-    conf_set "$u" admin_passwd "$pw"
+    if h=$(hash_master_password "$u" "$pw"); then
+        conf_set "$u" admin_passwd "$h"
+    else
+        print_warn "Could not hash the password (passlib missing?) — stored in plain text."
+        conf_set "$u" admin_passwd "$pw"
+    fi
+    rm -f "$(conf_file "$u").bak"
     echo "$(date '+%Y-%m-%d %H:%M:%S')  instance='$u'  master_password='$pw'  (changed by odoo-manage)" >> "$SECRETS_FILE"
     chmod 600 "$SECRETS_FILE"
     service_restart "$u"
@@ -1621,6 +2265,146 @@ cmd_cf_refresh() {   # cmd_cf_refresh <prune:true|false>
     fi
     write_cf_realip_conf "$v4 $v6"
     log_action "server" "cf-refresh added=$added stale=${#stale[@]} prune=$prune"
+}
+
+# ─── Login rate limit (Nginx limit_req) ──────────────────────────────────────
+# Slows password guessing. Each visitor IP may send LL_BURST login POSTs at once,
+# then <rate> per minute. This covers login, the 2FA code, sign-up, password
+# reset and API login. Page loads (GET) are never counted. The blocks live
+# between markers in the instance's own site file, so deleting the instance
+# removes them too. install_odoo.sh writes the same blocks.
+LL_MARK="odoo-manage login-limit"
+LL_BURST=10
+ll_name() { echo "${1//-/_}"; }   # Nginx variable names cannot contain "-"
+ll_rate() {
+    sed -nE "s/^limit_req_zone .* zone=odoo_login_$(ll_name "$1"):[0-9]+m rate=([0-9]+)r\/m;.*/\1/p" \
+        "/etc/nginx/sites-available/$1" 2>/dev/null | head -n 1 || true
+}
+
+ll_write_blocks() {   # ll_write_blocks <instance> <upstream> <rate> <dir>
+    local n up="$2" rate="$3" d="$4" port
+    n=$(ll_name "$1")
+    printf '%s\n' \
+        "# $LL_MARK BEGIN — slows password guessing (POSTs only, per visitor IP)" \
+        "map \$request_method \$odoo_login_key_$n {" \
+        "    POST    \$binary_remote_addr;" \
+        "    default \"\";" \
+        "}" \
+        "limit_req_zone \$odoo_login_key_$n zone=odoo_login_$n:10m rate=${rate}r/m;" \
+        "# $LL_MARK END" > "$d/top"
+    for port in 443 80; do
+        {
+            printf '%s\n' \
+                "    # $LL_MARK BEGIN — login, 2FA code, sign-up, password reset, API login" \
+                '    location ~ ^((/[a-z][a-z](_[A-Za-z0-9@]+)?)?/web/(login(/totp)?|signup|reset_password|session/authenticate)|/xmlrpc(/2)?/common)/?$ {' \
+                "        limit_req zone=odoo_login_$n burst=$LL_BURST nodelay;" \
+                '        limit_req_status 429;' \
+                '        error_page 429 = @odoo_login_limited;' \
+                "        proxy_pass http://$up;" \
+                '        proxy_http_version 1.1;' \
+                '        proxy_set_header Host $host;' \
+                '        proxy_set_header X-Real-IP $remote_addr;' \
+                '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;' \
+                '        proxy_set_header X-Forwarded-Proto $scheme;' \
+                '        proxy_read_timeout 600;'
+            # Same as this server's "location /": the HTTPS server adds its own
+            # security headers, so Odoo's copies are dropped there only.
+            [[ "$port" == 443 ]] && printf '%s\n' \
+                '        proxy_set_header X-Forwarded-Host $host;' \
+                '        proxy_hide_header X-Powered-By;' \
+                '        proxy_hide_header Server;' \
+                '        proxy_hide_header X-Frame-Options;' \
+                '        proxy_hide_header X-Content-Type-Options;'
+            printf '%s\n' \
+                '    }' \
+                '    location @odoo_login_limited {' \
+                '        default_type text/plain;' \
+                '        return 429 "Too many login attempts from your address. Wait a minute and try again.\n";' \
+                '    }' \
+                "    # $LL_MARK END"
+        } > "$d/loc$port"
+    done
+}
+
+# ll_insert <site> <dir>: print the site with the blocks added — the zone before
+# the first server, the locations before each server's "location /".
+ll_insert() {
+    awk -v d="$2" '
+        function put(f,   l) { while ((getline l < f) > 0) print l; close(f) }
+        !top && (/^# ── HTTPS/ || /^server[[:space:]]*[{]/)    { put(d "/top"); top = 1 }
+        /^[[:space:]]*server[[:space:]]*[{]/                   { srv = "" }
+        /^[[:space:]]*listen[[:space:]]+(\[::\]:)?443[^0-9]/   { srv = "443" }
+        /^[[:space:]]*listen[[:space:]]+(\[::\]:)?80[^0-9]/    { if (srv == "") srv = "80" }
+        /^[[:space:]]*location[[:space:]]+\/[[:space:]]*[{]/   { put(d "/loc" (srv == "443" ? "443" : "80")); n++ }
+        { print }
+        END { exit (n > 0 && top ? 0 : 3) }' "$1"
+}
+
+ll_remove() {   # ll_remove <site>: print the site without the marked blocks
+    awk -v m="$LL_MARK" '
+        index($0, m " BEGIN") { skip = 1; next }
+        skip { if (index($0, m " END")) skip = 0; next }
+        { print }' "$1"
+}
+
+cmd_login_limit() {   # cmd_login_limit <instance> <on|off|status> [per-minute]
+    local u="$1" mode="$2" rate="${3:-}" site cur up d bak
+    require_instance "$u"
+    site="/etc/nginx/sites-available/$u"
+    cur=$(ll_rate "$u")
+    if [[ "$mode" == status ]]; then
+        if [ ! -f "$site" ]; then row_info "Login rate limit" "not available (no Nginx)"
+        elif [[ -n "$cur" ]]; then row_ok "Login rate limit" "on: $LL_BURST at once, then $cur per minute per IP"
+        else row_warn "Login rate limit" "off — sudo odoo-manage login-limit --instance $u"; fi
+        return 0
+    fi
+    [ -f "$site" ] || print_error "'$u' has no Nginx site. The limit works only through Nginx."
+    print_section "Login rate limit — $u"
+    if [[ "$mode" == off ]]; then
+        if [[ -z "$cur" ]]; then print_info "Already off."; return 0; fi
+    else
+        rate="${rate:-${cur:-10}}"
+        [[ "$rate" =~ ^[0-9]+$ ]] && (( rate >= 2 && rate <= 600 )) \
+            || print_error "--rate must be the attempts per minute, from 2 to 600."
+        if [[ "$rate" == "$cur" ]]; then print_info "Already on: $LL_BURST at once, then $cur per minute per IP."; return 0; fi
+        up=$(sed -nE 's/^upstream[[:space:]]+([A-Za-z0-9_]+)[[:space:]]*[{].*/\1/p' "$site" | head -n 1)
+        [[ -n "$up" ]] || print_error "Could not read the Odoo upstream from $site."
+        # Behind the Cloudflare lock without the real-IP file, every visitor
+        # would share Cloudflare's addresses and the same limit.
+        if ufw status 2>/dev/null | grep -qE '^(80|443)/tcp( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+[0-9a-fA-F:.]+/[0-9]+' \
+           && [ ! -f "$CF_REALIP_CONF" ]; then
+            print_error "Cloudflare lock without the real-IP configuration — run 'sudo odoo-manage cf-refresh' first."
+        fi
+    fi
+
+    d=$(mktemp -d); bak=$(mktemp)
+    cp "$site" "$bak"
+    ll_remove "$bak" > "$d/clean"
+    if [[ "$mode" == off ]]; then
+        cat "$d/clean" > "$site"
+    else
+        ll_write_blocks "$u" "$up" "$rate" "$d"
+        if ! ll_insert "$d/clean" "$d" > "$d/new"; then
+            rm -rf "$d" "$bak"
+            print_error "No 'location /' block in $site (site not created by install_odoo.sh?) — nothing changed."
+        fi
+        cat "$d/new" > "$site"
+    fi
+    rm -rf "$d"
+    if ! nginx -t >/dev/null 2>&1; then
+        cat "$bak" > "$site"; rm -f "$bak"
+        print_error "Nginx rejected the change — site restored, nothing changed."
+    fi
+    rm -f "$bak"
+    systemctl reload nginx
+    if [[ "$mode" == off ]]; then
+        print_warn "Login rate limit of '$u' is OFF."
+        log_action "$u" "login-limit off"
+    else
+        print_security "Login rate limit of '$u' is ON: $LL_BURST attempts at once, then $rate per minute per visitor IP."
+        print_info "A blocked visitor gets HTTP 429 and can try again a few seconds later. Normal browsing is not counted."
+        log_action "$u" "login-limit on rate=$rate"
+    fi
 }
 
 # ─── Database manager (/web/database), opened temporarily for one IP ─────────
@@ -1911,6 +2695,7 @@ menu_service() {
         echo "   4) Restart"
         echo "   5) Live log (Ctrl+C to return)"
         echo "   6) Last 100 log lines"
+        echo "   7) Log errors only (with tracebacks)"
         echo "   0) Back"
         read -rp "  Select: " c || return 0
         lf=$(conf_get "$CUR" logfile)
@@ -1920,7 +2705,8 @@ menu_service() {
             3) if ask_yes_no "Stop '$CUR'? Users will be disconnected." n; then run_action service_stop "$CUR"; log_action "$CUR" "stop"; fi; pause ;;
             4) run_action service_restart "$CUR"; log_action "$CUR" "restart"; pause ;;
             5) trap ':' INT; tail -n 30 -f "$lf" || true; trap - INT ;;
-            6) tail -n 100 "$lf" || true; pause ;;
+            6) tail -n 100 "$lf" | tr -d '\000-\010\013-\037\177' || true; pause ;;
+            7) run_action cmd_logs "$CUR" true; pause ;;
             0) return 0 ;;
             *) ;;
         esac
@@ -2092,6 +2878,8 @@ menu_updates() {
         echo "   1) Update modules in one database"
         echo "   2) Update modules in all databases"
         echo "   3) Update Odoo (new code from GitHub, same version)"
+        echo "   4) Add modules from odoo-addons  (optional: list, choose, install)"
+        echo "   5) Update modules from odoo-addons"
         echo "   0) Back"
         echo -e "  ${DIM}Every update backs up the database(s) first and rolls back if it fails.${NC}"
         read -rp "  Select: " c || return 0
@@ -2105,6 +2893,8 @@ menu_updates() {
                  fi
                  pause ;;
             3) run_action cmd_update_odoo "$CUR" false; pause ;;
+            4) menu_addons; pause ;;
+            5) run_action cmd_addons_update "$CUR" false; pause ;;
             0) return 0 ;;
             *) ;;
         esac
@@ -2122,6 +2912,9 @@ menu_security() {
         echo "   3) Database filter (dbfilter)    — now: ${v:-not set}"
         echo "   4) Change master password"
         echo "   5) Refresh Cloudflare IP ranges  (server-wide)"
+        echo "   6) Odoo security alerts          (reads odoo.ia.sa)"
+        echo "   7) Login rate limit              — now: $( [[ -n "$(ll_rate "$CUR")" ]] && echo "on ($(ll_rate "$CUR")/min)" || echo off )"
+        echo "   8) Store master password hashed  — now: $(is_hashed "$(conf_get "$CUR" admin_passwd)" && echo hashed || echo 'plain text')"
         echo "   0) Back"
         read -rp "  Select: " c || return 0
         case "$c" in
@@ -2141,6 +2934,17 @@ menu_security() {
                pause ;;
             4) if ask_yes_no "Generate a new master password for '$CUR' (service restarts)?" n; then run_action cmd_master_password "$CUR"; fi; pause ;;
             5) run_action cmd_cf_refresh false; pause ;;
+            6) run_action cmd_alerts; pause ;;
+            7) if [[ -n "$(ll_rate "$CUR")" ]]; then
+                   if ask_yes_no "Turn the login rate limit of '$CUR' OFF?" n; then run_action cmd_login_limit "$CUR" off; fi
+               elif ask_yes_no "Limit login attempts on '$CUR' ($LL_BURST at once, then 10 per minute per IP)?" y; then
+                   run_action cmd_login_limit "$CUR" on 10
+               fi
+               pause ;;
+            8) if ask_yes_no "Store the master password of '$CUR' hashed? It stays the same (service restarts)." y; then
+                   run_action cmd_master_password "$CUR" hash
+               fi
+               pause ;;
             0) return 0 ;;
             *) ;;
         esac
@@ -2206,6 +3010,8 @@ Commands:
   list                                   All instances (version, port, status, domain)
   status     --instance N                Health check
   start|stop|restart --instance N        Service control
+  logs       --instance N [--errors] [--lines L]   Last L lines (100), or only the errors
+                                         with their tracebacks (scans the last 5000)
   dbs        --instance N                List databases
   create-db  --instance N --db NAME [--login LOGIN]
   duplicate  --instance N --db NAME --to NEW [--neutralize]   Copy (source stays online)
@@ -2216,6 +3022,9 @@ Commands:
   db-manager --instance N (--open [--minutes M] [--ip IP] | --close | --status)
   update-modules --instance N (--db NAME | --all) --modules LIST|all
   update-odoo    --instance N [--yes]      Without --yes: only shows what is new
+  addons     --instance N                Optional modules from odoo-addons for this Odoo version
+  addons     --instance N --install NAME[,NAME] (--db NAME | --all)   Backup first, rollback on failure
+  addons     --instance N --update [--yes]   Newest version of installed odoo-addons modules
   backup     --instance N (--db NAME | --all) [--keep K]
   backups    --instance N                List backups
   restore    --instance N --file DIR [--db NAME] [--overwrite] [--neutralize] [--yes]
@@ -2223,8 +3032,12 @@ Commands:
   security   --instance N                Security report
   list-db    --instance N (--on | --off)
   dbfilter   --instance N (--value REGEX | --clear)
-  master-password --instance N           Generate a new master password
+  master-password --instance N [--hash]  Generate a new master password (stored hashed);
+                                         --hash: keep the current one, store it hashed
   cf-refresh [--prune]                   Update Cloudflare-only 80/443 rules (server-wide)
+  alerts     [--instance N]              Odoo security alerts from odoo.ia.sa that affect you
+  login-limit --instance N [--rate R | --off]   Limit login attempts per visitor IP
+                                         ($LL_BURST at once, then R per minute; default 10)
   delete     --instance N [--backup] [--keep-db] [--force] [--dry-run]
 
 Backups: $BACKUP_ROOT/<instance>/<database>/<timestamp>/  (root only)
@@ -2242,7 +3055,8 @@ main() {
     local cmd="$1"; shift
     local inst="" db="" all=false keep="" file="" login="admin" overwrite=false neutralize=false yes=false
     local mode="" at="02:30" value="" prune=false del_args=()
-    local to="" ip="" minutes="15" dbm="" backup=true modules=""
+    local to="" ip="" minutes="15" dbm="" backup=true modules="" errors=false lines="" rate="" hash_only=""
+    local install="" update=false
     need() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || print_error "Option '$1' requires a value (see --help)."; }
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -2271,6 +3085,12 @@ main() {
             --status)     dbm="status"; shift ;;
             --no-backup)  backup=false; shift ;;
             --modules)    need "$@"; modules="$2"; shift 2 ;;
+            --errors)     errors=true; shift ;;
+            --lines)      need "$@"; lines="$2"; shift 2 ;;
+            --rate)       need "$@"; rate="$2"; shift 2 ;;
+            --hash)       hash_only=hash; shift ;;
+            --install)    need "$@"; install="$2"; shift 2 ;;
+            --update)     update=true; shift ;;
             --backup|--keep-db|--force|--dry-run) del_args+=("$1"); shift ;;
             -h|--help)    show_help; exit 0 ;;
             *)            print_error "Unknown option '$1' (see --help)." ;;
@@ -2303,13 +3123,22 @@ main() {
                          if $all; then cmd_update_modules "$inst" --all "$modules"
                          else [[ -n "$db" ]] || print_error "Use --db NAME or --all."; cmd_update_modules "$inst" "$db" "$modules"; fi ;;
         update-odoo)     cmd_update_odoo "$inst" "$yes" ;;
+        addons)          if [[ -n "$install" ]]; then
+                             if $all; then cmd_addons_install "$inst" "$install" --all
+                             else [[ -n "$db" ]] || print_error "Use --db NAME or --all."; cmd_addons_install "$inst" "$install" "$db"; fi
+                         elif $update; then cmd_addons_update "$inst" "$yes"
+                         else cmd_addons_list "$inst"; fi ;;
         db-manager)      cmd_db_manager "$inst" "${dbm:-status}" "$minutes" "$ip" ;;
         schedule)        [[ -n "$mode" ]] || print_error "Use --daily, --weekly or --off."; cmd_schedule "$inst" "$mode" "${keep:-7}" "$at" ;;
         security)        cmd_security_report "$inst" ;;
         list-db)         [[ "$mode" == on || "$mode" == off ]] || print_error "Use --on or --off."; cmd_list_db "$inst" "$mode" ;;
         dbfilter)        [[ -n "$value" ]] || print_error "Use --value REGEX or --clear."; cmd_dbfilter "$inst" "$value" ;;
-        master-password) cmd_master_password "$inst" ;;
+        master-password) cmd_master_password "$inst" "$hash_only" ;;
         cf-refresh)      cmd_cf_refresh "$prune" ;;
+        alerts)          cmd_alerts "$inst" ;;
+        logs)            cmd_logs "$inst" "$errors" "$lines" ;;
+        login-limit)     if [[ "$mode" == off ]]; then cmd_login_limit "$inst" off
+                         else [[ -z "$mode" ]] || print_error "Use --rate R or --off."; cmd_login_limit "$inst" on "$rate"; fi ;;
         delete)          cmd_delete "$inst" "${del_args[@]}" ;;
         help|-h|--help)  show_help ;;
         *)               print_error "Unknown command '$cmd' (see --help)." ;;

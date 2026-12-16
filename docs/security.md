@@ -28,10 +28,10 @@ does **not** protect against.
    against the release's `SHA256SUMS`:
 
    ```bash
-   git clone --branch 3.2.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+   git clone --branch 3.3.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
    cd InstallOdooScript
    sha256sum -c SHA256SUMS            # every line must say OK
-   git verify-tag 3.2.0               # if the tag is signed (shows "Good signature")
+   git verify-tag 3.3.0               # if the tag is signed (shows "Good signature")
    ```
 
 2. **Read the scripts.** They are plain Bash, with no compiled or obfuscated parts and
@@ -87,11 +87,14 @@ server, update it yourself first and review what will change.
 | `pypi.org` | Python packages from Odoo's `requirements.txt` (exact versions) | HTTPS and pip's checks |
 | `cloudflare.com/ips-v4`, `ips-v6` | Cloudflare ranges *(Cloudflare lock only)* | Each line must be a valid CIDR; an incomplete list is refused |
 | Let's Encrypt | Certificate *(with `--ssl`)* | ACME protocol |
+| `odoo.ia.sa/news.json` | Odoo security alerts *(only when you run `odoo-manage alerts`)* | HTTPS. Read as data and never executed: texts are stripped of control characters, links outside `odoo.ia.sa` are not shown, and the fix command is built by the tool, not taken from the file |
 
 ## What the toolkit never does
 
 - **No telemetry.** It sends nothing about you or your server to the project or to
-  anyone else. The only outbound connections are the downloads above.
+  anyone else. The only outbound connections are the downloads above. Reading the
+  alerts is a plain download, the same as opening the page in a browser: the website
+  sees your server's IP address and nothing else, and it happens only when you ask.
 - **Passwords stay on the server.** They are written only to root-only files and
   shown once on screen.
 - **No remote control.** No extra SSH keys, users, cron jobs or services beyond
@@ -158,7 +161,16 @@ restore databases).
   (mode `600`). It is **not** stored in the manifest.
 - If you saved the installer output (for example with `| tee install.log`), delete
   that file: it contains the password.
-- Rotate it with `sudo odoo-manage master-password --instance <name>`.
+- **Stored hashed in the config** *(from 3.3.0)*. `admin_passwd` holds a
+  `pbkdf2-sha512` hash, the format Odoo writes itself when you change the password in
+  the database manager. Reading `/etc/<instance>-server.conf` (for example from a
+  config backup) does not reveal the password. You still type the normal password
+  in the database manager.
+- **Older servers:** `sudo odoo-manage master-password --instance <name> --hash`
+  stores the current password hashed, without changing it. The security report warns
+  while it is in plain text.
+- Rotate it with `sudo odoo-manage master-password --instance <name>`. The new one is
+  also stored hashed.
 
 `odoo-manage create-db` also replaces the default `admin/admin` user password with a
 random one, saved in the same file.
@@ -190,6 +202,20 @@ The generated site and the global Nginx settings include:
 - **Sensitive files blocked:** `.env`, `.git`, `.sql`, `.conf`, `.bak`, `.log`,
   `.sh` … return `404`.
 - **Host check.** Requests with another `Host` header are dropped (`444`).
+- **Login rate limit** *(from 3.3.0)*. Each visitor IP may send 10 login attempts
+  at once, then 10 per minute. After that it gets `429` (plain text) for a few seconds.
+  - **Covered:** login, the 2FA code, sign-up, password reset, `/web/session/authenticate`
+    and `/xmlrpc/2/common` (also its older form `/xmlrpc/common`).
+  - **Only POSTs count**, so opening pages is never limited.
+  - **Not covered:** `/xmlrpc/2/object` and `/jsonrpc`, which integrations call many
+    times a minute; limiting them would break integrations.
+  - **Change or remove it:** `odoo-manage login-limit --rate R` or `--off`. Servers
+    installed before 3.3.0 get it with `sudo odoo-manage login-limit --instance <name>`.
+  - **Behind Cloudflare** it needs the real visitor IP: use the Cloudflare lock, or
+    run `cf-refresh`. Otherwise every visitor shares Cloudflare's addresses and the
+    same limit.
+  - **One office, one IP:** colleagues behind one IP share the limit. If many of them
+    log in within the same minute, raise it with `--rate 30`.
 - **Security headers.** Each appears once, including on static files:
   - `X-Frame-Options: SAMEORIGIN`
   - `X-Content-Type-Options: nosniff`
@@ -203,6 +229,8 @@ Check:
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' https://erp.example.com/web/database/manager   # 403
 curl -sI https://erp.example.com/web/login | grep -iE '^(server|strict-transport)'
+# login limit: the last attempts return 429
+for i in $(seq 1 15); do curl -s -o /dev/null -w '%{http_code} ' -X POST https://erp.example.com/web/login; done; echo
 ```
 
 ## Database manager, list_db and dbfilter

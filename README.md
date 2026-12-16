@@ -3,7 +3,7 @@
 [![Ubuntu 22.04 | 24.04](https://img.shields.io/badge/Ubuntu-22.04%20|%2024.04-333333?logo=ubuntu)](https://ubuntu.com/)
 [![Odoo 17–20](https://img.shields.io/badge/Odoo-17.0%20|%2018.0%20|%2019.0%20|%2020.0-00A09D?logo=odoo)](https://www.odoo.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-3.2.0-blueviolet)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.3.0-blueviolet)](CHANGELOG.md)
 
 Bash toolkit to **install, manage and safely remove multiple isolated Odoo Community
 instances** on one Ubuntu server — with Nginx, Let's Encrypt, a Cloudflare-only
@@ -27,6 +27,16 @@ firewall, workers, wkhtmltopdf and OCA `queue_job`.
   rename, import and export Odoo `.zip` backups), backups, restore, scheduled
   backups, safe updates of modules and Odoo with automatic rollback, and security
   checks of the instance and the server.
+- **Security built in**: a login rate limit in Nginx, the master password stored
+  hashed, and `odoo-manage alerts`, which tells you whether a published Odoo security
+  alert affects your server.
+- **Errors at a glance**: `odoo-manage logs --errors` groups Odoo's errors with their
+  tracebacks.
+- **Optional modules** from [odoo-addons](https://github.com/IbrahimAljuhani/odoo-addons):
+  list, install and update them from `odoo-manage`, with a backup first and rollback on
+  failure. Nothing is downloaded unless you ask.
+- **Works with AI assistants**: an [agent skill](#using-it-with-an-ai-assistant) teaches
+  Claude Code, Codex and others the toolkit's commands and safety rules.
 - **Safe deletion** with backup, or `--keep-db` to reinstall without losing data.
 
 ## Requirements
@@ -45,7 +55,7 @@ firewall, workers, wkhtmltopdf and OCA `queue_job`.
 ### 1. Download
 
 ```bash
-git clone --branch 3.2.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+git clone --branch 3.3.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
 cd InstallOdooScript
 sha256sum -c SHA256SUMS        # every line must say OK
 chmod +x *.sh
@@ -93,7 +103,7 @@ sudo odoo-manage
 ```
 
 The menu offers health checks, service control, databases, backup and restore,
-module and Odoo updates, and security settings.
+module and Odoo updates, optional modules, and security settings and alerts.
 
 New server? Prepare it first (SSH keys, fail2ban, automatic updates, swap):
 [docs/server-preparation.md](docs/server-preparation.md).
@@ -111,7 +121,8 @@ These scripts run as root, so they are written to be checked, not just trusted:
 - **Plain Bash, open source.** Nothing is compiled or obfuscated, and no code is
   fetched from this project at run time.
 - **No telemetry.** Nothing about you or your server is sent anywhere. Passwords stay
-  in root-only files on your server.
+  in root-only files on your server. `odoo-manage alerts` reads the project's list of
+  security alerts only when you run it, as a browser would.
 - **Every change is documented.** [docs/security.md](docs/security.md) lists each
   system-wide change, each external download and how it is verified, and what the
   toolkit does **not** protect against.
@@ -131,7 +142,7 @@ These scripts run as root, so they are written to be checked, not just trusted:
 | [Preparing a new server](docs/server-preparation.md) | Before installing: admin user, SSH keys, fail2ban, automatic updates, swap |
 | [Installation](docs/installation.md) | All options, the wizard, workers, versions, dry-run |
 | [Cloudflare & SSL](docs/cloudflare-ssl.md) | Cloudflare lock, the install workflow, certificates, renewal |
-| [odoo-manage](docs/odoo-manage.md) | Menu and commands: databases, import/export, updates, backup, restore, schedules, security |
+| [odoo-manage](docs/odoo-manage.md) | Menu and commands: databases, import/export, updates, optional modules, backup, restore, schedules, logs, security and alerts |
 | [Deleting instances](docs/deleting.md) | `delete_odoo.sh`, backups, `--keep-db`, what is removed |
 | [Security](docs/security.md) | What changes on your server, downloads and their verification, limits, hardening, production checklist |
 | [queue_job & PDF reports](docs/features.md) | Background jobs, wkhtmltopdf and unstyled PDFs |
@@ -157,7 +168,7 @@ If you manage your server with an AI assistant (Claude Code or Codex, for exampl
   - ask you before anything that cannot be undone;
   - never display passwords.
 
-**Get the skill.** It is on the `main` branch; the 3.2.0 release files do not include it.
+**Get the skill.** It is on the `main` branch and in the release files from 3.3.0 on.
 The clone goes into its own folder, so it does not clash with a copy you cloned to install:
 
 ```bash

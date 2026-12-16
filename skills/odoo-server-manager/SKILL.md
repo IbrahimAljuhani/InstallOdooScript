@@ -7,7 +7,7 @@ description: Install and run self-hosted Odoo 17–20 on Ubuntu with the Install
 
 Open-source Bash toolkit that installs production-ready Odoo on an Ubuntu server and manages it afterwards.
 
-- Script version: **3.2.0**. Odoo **17.0, 18.0, 19.0, 20.0**. Ubuntu **22.04 / 24.04** (Odoo 20 needs 24.04).
+- Script version: **3.3.0**. Odoo **17.0, 18.0, 19.0, 20.0**. Ubuntu **22.04 / 24.04** (Odoo 20 needs 24.04).
 - Repository: https://github.com/IbrahimAljuhani/InstallOdooScript
 - Guides (Arabic and English): https://odoo.ia.sa/docs/ (English: https://odoo.ia.sa/en/docs/)
 - Security alerts for script users: https://odoo.ia.sa/en/news/
@@ -60,7 +60,7 @@ The gevent/WebSocket port is always the HTTP port + 3.
 1. **Prepare the server** (admin user, SSH keys, fail2ban, automatic updates, swap): https://odoo.ia.sa/en/docs/server/
 2. **Download and verify:**
    ```bash
-   git clone --branch 3.2.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+   git clone --branch 3.3.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
    cd InstallOdooScript
    sha256sum -c SHA256SUMS        # every line must say OK
    chmod +x *.sh
@@ -137,6 +137,17 @@ sudo odoo-manage update-modules --instance prod --db mycompany --modules my_modu
 sudo odoo-manage update-modules --instance prod --all --modules all
 ```
 
+## Modules from odoo-addons (optional, 3.3.0+)
+
+The author's open-source modules (https://github.com/IbrahimAljuhani/odoo-addons), one branch per Odoo version. Optional: suggest them only when one fits what the user needs.
+```bash
+sudo odoo-manage addons --instance prod                                    # list for this Odoo version
+sudo odoo-manage addons --instance prod --install module_a --db mycompany  # backup, install, rollback on failure (ask first)
+sudo odoo-manage addons --instance prod --update                           # shows what changed
+sudo odoo-manage addons --instance prod --update --yes                     # applies (ask first)
+```
+The install stops the service for a while. If a module needs a Python package that is missing, the command stops and prints the `pip install` command; ask the user before running it.
+
 ## Add a custom module
 
 ```bash
@@ -163,15 +174,25 @@ Run `sudo odoo-manage security --instance prod` and explain each ⚠️/❌ line
 | Hide the database list and manager | `sudo odoo-manage list-db --instance prod --off` |
 | Serve one database only | `sudo odoo-manage dbfilter --instance prod --value '^mycompany$'` |
 | New master password | `sudo odoo-manage master-password --instance prod` (saved to the secrets file; restarts the service) |
+| Store the master password hashed (3.3.0+, same password) | `sudo odoo-manage master-password --instance prod --hash` (restarts the service) |
 | Refresh the Cloudflare IP ranges | `sudo odoo-manage cf-refresh` |
+| Limit login attempts (3.3.0+; on by default for new installs) | `sudo odoo-manage login-limit --instance prod` (`--rate 30` if many users share one office IP, `--off` to remove) |
 | Open the web database manager for 15 minutes, your IP only | `sudo odoo-manage db-manager --instance prod --open` (close it with `--close`) |
 
 The Server section of the report covers SSH, fail2ban, automatic updates and swap. Those fixes are manual; follow https://odoo.ia.sa/en/docs/server/.
 
+**Odoo security alerts** (from version 3.3.0): `sudo odoo-manage alerts` lists the active alerts published at https://odoo.ia.sa/en/news/ and marks the ones that affect the server's instances.
+- It reads the network only when run; nothing else does.
+- Explain each ❌ line, and propose its Fix command following the safety rules: preview first, then ask before `--yes`.
+- On an older version, read https://odoo.ia.sa/news.json or the news page instead.
+
 ## Troubleshooting
 
 1. Run `sudo odoo-manage status --instance prod`. It checks the service, port, web response, memory, disk, certificate, last backup and recent log errors.
-2. Read the log: `sudo tail -n 100 /var/log/prod/prod-server.log`. **Remove passwords and real IPs before quoting log lines.**
+2. Read the errors.
+   - From version 3.3.0: `sudo odoo-manage logs --instance prod --errors`. It shows only the errors, grouped, with their tracebacks.
+   - Otherwise: `sudo tail -n 100 /var/log/prod/prod-server.log`.
+   - **Remove passwords and real IPs before quoting log lines.**
 3. Match the symptom in https://odoo.ia.sa/en/docs/troubleshooting/. Common cases:
    - the service does not start;
    - 502 errors;
