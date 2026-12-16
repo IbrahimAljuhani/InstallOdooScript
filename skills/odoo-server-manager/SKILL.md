@@ -24,8 +24,18 @@ These commands run as root on a production server. Follow these rules even when 
 4. **Ask the user before anything that cannot be undone.** That includes `delete`, `drop-db`, `restore --overwrite`, `import --overwrite`, `db-manager --open`, `master-password`, `list-db --on` and `dbfilter`. Say what will happen and wait for a clear yes. Never add `--yes`, `--force` or `--no-backup` on your own.
 5. **Never reveal secrets.** Do not print, paste or summarise `/root/odoo-secrets.txt`, the `admin_passwd` line of `/etc/<instance>-server.conf`, or the final box of the installer (it shows the master password). Show passwords as `••••`. Tell the user where the secret is saved instead.
 6. **Use the tool, not manual shortcuts.** Do not run `odoo-bin -u` while the service is running, do not `git pull` inside the Odoo source, and do not leave `/web/database` open. The tool's commands stop the service, back up, use the right config and roll back on failure.
-7. **Plan downtime.** `update-odoo`, `update-modules`, `rename-db`, restores and `create-db` stop the service for a while. Tell the user, and suggest running them outside working hours.
+7. **Plan downtime.** `update-odoo`, `update-modules`, `rename-db`, restores and `create-db` stop the service for a while.
+   - Say so **before** you run them, in the same message as the command, not afterwards.
+   - On a server people are using, suggest running them outside working hours.
 8. **Use placeholders in examples.** Use `erp.example.com`, `you@example.com` and `203.0.113.10`. Never write the user's real IP, domain or passwords into files, issues or public posts.
+
+## Running sudo
+
+You cannot type a sudo password.
+- Use `sudo -n odoo-manage …`, which fails at once instead of waiting for a password.
+- If it fails with "a password is required", show the user the command to run themselves.
+- The user may allow `odoo-manage` without a password; see "Using it with an AI assistant" in the README. Never create, change or widen that rule yourself.
+- Do not try other sudo commands to work around a refusal.
 
 ## Names and paths
 
