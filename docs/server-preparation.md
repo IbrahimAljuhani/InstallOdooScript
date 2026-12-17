@@ -49,6 +49,10 @@ If `/var/run/reboot-required` exists afterwards, reboot once:
 sudo reboot
 ```
 
+If `apt` stops with `dpkg was interrupted` or another dpkg error, the provider's image
+came with an unfinished update. Fix it before going on: see
+[apt or dpkg errors on a new server](troubleshooting.md#apt-or-dpkg-errors-on-a-new-server).
+
 ## 3. Log in with an SSH key
 
 A key cannot be guessed. A password can.
@@ -67,8 +71,13 @@ ssh-keygen -t ed25519
 ssh-copy-id myadmin@203.0.113.10
 ```
 
-Press Enter to accept the default file. A passphrase protects the key if your computer
-is stolen.
+At `Enter file in which to save the key`, **press Enter only**. Do not type a name:
+the key would be saved under that name in the current folder, and the next command
+would not find it. A passphrase protects the key if your computer is stolen.
+
+On Windows, `Cannot find path ...\.ssh\id_ed25519.pub` means the key is not there. Press
+Ctrl+C at the password prompt (nothing would be copied), create the key, then run the
+command again.
 
 Test it: `ssh myadmin@203.0.113.10` must log in **without asking for the server
 password**. Do not go on until it does.

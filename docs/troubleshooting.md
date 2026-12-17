@@ -9,6 +9,7 @@ certificate and recent log errors:
 sudo odoo-manage status --instance <instance>
 ```
 
+- [apt or dpkg errors on a new server](#apt-or-dpkg-errors-on-a-new-server)
 - [Installation stopped halfway](#installation-stopped-halfway)
 - [Service does not start](#service-does-not-start)
 - [502 / "Service temporarily unavailable"](#502--service-temporarily-unavailable)
@@ -21,6 +22,59 @@ sudo odoo-manage status --instance <instance>
 - [Harmless messages in the log](#harmless-messages-in-the-log)
 
 ---
+
+## apt or dpkg errors on a new server
+
+Some provider images come with a system update that was cut off halfway. `apt` then
+stops before anything else can be installed, the installer included:
+
+| Message | What to do |
+|---|---|
+| `dpkg was interrupted, you must manually run 'sudo dpkg --configure -a'` | Run `sudo dpkg --configure -a`, then update again |
+| `Could not get lock` / `Waiting for cache lock` | Automatic updates are running. Wait a few minutes and try again. Do not delete the lock files |
+| `parsing file '/var/lib/dpkg/updates/0000'` … `end of file after field name` | The dpkg journal is damaged: see 1 below |
+| `package is in a very bad inconsistent state; you should reinstall it` | One package is broken: see 2 below |
+
+First make sure no update is running. `unattended-upgrade-shutdown --wait-for-signal`
+in the output is fine: it only waits for shutdown.
+
+```bash
+pgrep -a 'apt|dpkg|unattended'
+```
+
+**1. Damaged dpkg journal.** Move the journal files aside (kept, not deleted) and let
+dpkg finish:
+
+```bash
+sudo mkdir -p /root/dpkg-updates-bak
+sudo mv /var/lib/dpkg/updates/* /root/dpkg-updates-bak/
+sudo dpkg --configure -a
+```
+
+**2. A package in an inconsistent state.** dpkg refuses to configure or remove it until
+it is reinstalled. Put the package name from the message in place of `<package>`:
+
+```bash
+cd /tmp && apt-get download <package>
+sudo dpkg -i --force-all <package>_*.deb
+sudo dpkg --configure -a && sudo apt -f install -y
+```
+
+If you do not need the package (for example `landscape-common`), remove it afterwards
+with `sudo apt purge -y <package>`.
+
+**Then check and update:**
+
+```bash
+sudo dpkg --audit && echo "dpkg OK"
+sudo apt update && sudo apt full-upgrade -y && sudo apt autoremove -y
+```
+
+Reboot if `/var/run/reboot-required` exists.
+
+Do not install Odoo until `dpkg OK` is printed. On a new server with nothing on it,
+reinstalling the OS from your provider's panel is often faster and safer than repairing
+it. After a reinstall, `ls /var/lib/dpkg/updates/ | wc -l` must print `0`.
 
 ## Installation stopped halfway
 
@@ -142,6 +196,6 @@ cat /etc/nginx/conf.d/ws_upgrade_map.conf
 
 | Message | Meaning |
 |---|---|
-| `docutils` warnings (`Unexpected indentation`, `Block quote ends without a blank line`) while installing `queue_job` | Formatting of the module description; harmless |
+| `docutils` warnings (`<string>:38: (ERROR/3) Unexpected indentation`, `Block quote ends without a blank line`) while installing a module such as `queue_job` or `point_of_sale` | Formatting of a module description, for example the one of Odoo's own `mail` module, which `point_of_sale` installs. Despite the word `ERROR`, harmless: the install goes on |
 | A single `relation "ir_module_module" does not exist` / `bad query` | Cron looked at a database that was still being created or restored. `odoo-manage` stops the service while creating a database; a restore under a new name runs with the service up, so one such line can appear. |
 | `Service temporarily unavailable` for a few seconds | Nginx during an Odoo restart |
