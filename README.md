@@ -35,8 +35,10 @@ firewall, workers, wkhtmltopdf and OCA `queue_job`.
 - **Optional modules** from [odoo-addons](https://github.com/IbrahimAljuhani/odoo-addons):
   list, install and update them from `odoo-manage`, with a backup first and rollback on
   failure. Nothing is downloaded unless you ask.
-- **Works with AI assistants**: an [agent skill](#using-it-with-an-ai-assistant) teaches
-  Claude Code, Codex and others the toolkit's commands and safety rules.
+- **Works with AI assistants**: a [step-by-step guide for any AI chat](ODOO-ASSISTANT.md) that
+  walks you through every task while you run the commands, and an
+  [agent skill](#using-it-with-an-ai-assistant) that teaches Claude Code, Codex and others the
+  toolkit's commands and safety rules.
 - **Safe deletion** with backup, or `--keep-db` to reinstall without losing data.
 
 ## Requirements
@@ -157,7 +159,14 @@ Release notes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Using it with an AI assistant
 
-If you manage your server with an AI assistant (Claude Code or Codex, for example), give it the
+**Any AI chat (ChatGPT, Claude, Gemini …), you run the commands.** Give it
+[ODOO-ASSISTANT.md](ODOO-ASSISTANT.md) and write "Help me". It asks where you are, then guides
+you one command at a time through preparing the server, installing, the domain and Cloudflare,
+day-to-day tasks and troubleshooting. It reads what you paste back and tells you the next step.
+It never gets access to your server, and it never asks for passwords. The same file can be
+copied or downloaded from the [guides page](https://odoo.ia.sa/en/docs/ai/#assistant).
+
+**An agent that runs on the server.** If you manage your server with an AI assistant (Claude Code or Codex, for example), give it the
 **agent skill** in [skills/odoo-server-manager/SKILL.md](skills/odoo-server-manager/SKILL.md).
 
 **What the assistant gets from it:**
