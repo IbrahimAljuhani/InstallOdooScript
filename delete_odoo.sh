@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Instance Deletion Script
 # Author: Ibrahim Aljuhani
-# Compatible with: install_odoo.sh v3.3.1
+# Compatible with: install_odoo.sh v3.3.2
 # Features: Safe detection, Dry-run, Non-interactive, Backup, Full cleanup
 ################################################################################
 set -euo pipefail
@@ -93,7 +93,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Instance Deletion Tool"
-    box_title "Version 3.3.1"
+    box_title "Version 3.3.2"
     box_bottom
     echo ""
 }
@@ -154,7 +154,7 @@ show_help() {
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Instance Detection
-#  Validates all artifacts created by install_odoo.sh v3.3.1
+#  Validates all artifacts created by install_odoo.sh v3.3.2
 # ─────────────────────────────────────────────────────────────────────────────
 is_odoo_instance() {
     local user="$1"

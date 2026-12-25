@@ -1,5 +1,28 @@
 # Changelog
 
+## 3.3.2 — 2026-12-25
+
+Two hardening fixes; no new features.
+
+**Existing servers:** copy the new `odoo_manage.sh` into place (see
+[odoo-manage → Installation](docs/odoo-manage.md#installation)). Nothing changes on
+running instances. The installer change applies to new instances.
+
+### Security
+- **The installer checks the Cloudflare IP lists it downloads.** Every entry must be an
+  address range, and the list must be complete enough; otherwise the built-in IPv4 list
+  is used and IPv6 rules are skipped, as when the download fails. Before, the lists went
+  unchecked into the firewall rules, the Nginx real-IP config and a Python check.
+  `odoo-manage cf-refresh` already checked them this way. The Python check now reads
+  the ranges from its environment, never from its own code.
+- **odoo-manage creates the secrets file as root-only before writing to it.**
+  `create-db` and `master-password` first create `/root/odoo-secrets.txt` with mode 600,
+  as the installer does, instead of writing it and then changing its mode.
+
+### Changed
+- `ODOO-ASSISTANT.md`: day-to-day tasks (path D) start by checking that the user is
+  logged in to the server, and give the `ssh` command first when not.
+
 ## 3.3.1 — 2026-12-25
 
 Fixes and hardening; no new features.

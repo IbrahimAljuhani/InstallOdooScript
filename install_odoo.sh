@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Multi-Instance Installation Script
 # Author: Ibrahim Aljuhani
-# Version: 3.3.1
+# Version: 3.3.2
 # Supports: Ubuntu 22.04+
 # Architecture: Configuration-First Pattern (Gather → Validate → Execute)
 # Modes: Interactive | Non-Interactive | Dry-Run
@@ -116,7 +116,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Multi-Instance Installer"
-    box_title "Version 3.3.1"
+    box_title "Version 3.3.2"
     box_bottom
     echo ""
 }
@@ -344,11 +344,11 @@ warn_if_domain_not_behind_cloudflare() {
         return
     fi
 
-    if command -v python3 &>/dev/null && python3 -I - "$resolved_ip" <<PYEOF
-import ipaddress, sys
+    # The ranges go through the environment, never into the Python code itself.
+    if command -v python3 &>/dev/null && CF_RANGES="$CF_IPV4_LIST $CF_IPV6_LIST" python3 -I - "$resolved_ip" <<'PYEOF'
+import ipaddress, os, sys
 ip = ipaddress.ip_address(sys.argv[1])
-ranges = """$CF_IPV4_LIST
-$CF_IPV6_LIST""".strip().splitlines()
+ranges = os.environ.get("CF_RANGES", "").split()
 for r in ranges:
     r = r.strip()
     if not r:
@@ -1486,11 +1486,21 @@ wait_for_http_port() {
 }
 
 # Populate CF_IPV4_LIST / CF_IPV6_LIST (live list, built-in fallback for IPv4).
+# cf_list_valid "<list>" <min>: every entry is a CIDR and there are at least <min>
+# of them. The list comes from the network and ends up in UFW rules, the Nginx
+# real-IP config and a Python check: never use it unchecked (same test as
+# odoo-manage cf-refresh).
+cf_list_valid() {
+    local c n=0
+    for c in $1; do
+        [[ "$c" =~ ^[0-9a-fA-F:.]+/[0-9]+$ ]] || return 1
+        n=$((n + 1))
+    done
+    (( n >= $2 ))
+}
+
 _fetch_cloudflare_ips() {
-    print_step "Fetching current Cloudflare IP ranges..."
-    CF_IPV4_LIST=$(curl -fsSL --max-time 10 https://www.cloudflare.com/ips-v4 2>/dev/null) || {
-        print_warn "Could not fetch Cloudflare IPs — using built-in fallback list."
-        CF_IPV4_LIST="173.245.48.0/20
+    local fallback_v4="173.245.48.0/20
 103.21.244.0/22
 103.22.200.0/22
 103.31.4.0/22
@@ -1505,12 +1515,17 @@ _fetch_cloudflare_ips() {
 104.24.0.0/14
 172.64.0.0/13
 131.0.72.0/22"
-    }
-
-    CF_IPV6_LIST=$(curl -fsSL --max-time 10 https://www.cloudflare.com/ips-v6 2>/dev/null) || {
-        print_warn "Could not fetch Cloudflare IPv6 IPs — skipping IPv6 rules."
+    print_step "Fetching current Cloudflare IP ranges..."
+    CF_IPV4_LIST=$(curl -fsSL --max-time 10 https://www.cloudflare.com/ips-v4 2>/dev/null) || CF_IPV4_LIST=""
+    if ! cf_list_valid "$CF_IPV4_LIST" 10; then
+        print_warn "Could not fetch a valid Cloudflare IPv4 list — using the built-in fallback list."
+        CF_IPV4_LIST="$fallback_v4"
+    fi
+    CF_IPV6_LIST=$(curl -fsSL --max-time 10 https://www.cloudflare.com/ips-v6 2>/dev/null) || CF_IPV6_LIST=""
+    if ! cf_list_valid "$CF_IPV6_LIST" 3; then
+        print_warn "Could not fetch a valid Cloudflare IPv6 list — skipping IPv6 rules."
         CF_IPV6_LIST=""
-    }
+    fi
 }
 
 # Restrict 80/443 to Cloudflare IPs. Called at the END of step_configure_nginx,
@@ -2052,7 +2067,7 @@ step_generate_manifest() {
   "workers":          $OE_WORKERS,
   "cloudflare_lock":  $CLOUDFLARE_LOCK,
   "wkhtmltopdf":      $( [[ "$INSTALL_WKHTMLTOPDF" == "True" ]] && echo true || echo false ),
-  "script_version":   "3.3.1",
+  "script_version":   "3.3.2",
   "nginx_enabled":    $NGINX_EN,
   "domain":           "$NGINX_DOMAIN",
   "ssl_enabled":      $SSL_EN,

@@ -7,7 +7,7 @@ description: Install and run self-hosted Odoo 17–20 on Ubuntu with the Install
 
 Open-source Bash toolkit that installs production-ready Odoo on an Ubuntu server and manages it afterwards.
 
-- Script version: **3.3.1**. Odoo **17.0, 18.0, 19.0, 20.0**. Ubuntu **22.04 / 24.04** (Odoo 20 needs 24.04).
+- Script version: **3.3.2**. Odoo **17.0, 18.0, 19.0, 20.0**. Ubuntu **22.04 / 24.04** (Odoo 20 needs 24.04).
 - Repository: https://github.com/IbrahimAljuhani/InstallOdooScript
 - Guides (Arabic and English): https://odoo.ia.sa/docs/ (English: https://odoo.ia.sa/en/docs/)
 - Security alerts for script users: https://odoo.ia.sa/en/news/
@@ -60,7 +60,7 @@ The gevent/WebSocket port is always the HTTP port + 3.
 1. **Prepare the server** (admin user, SSH keys, fail2ban, automatic updates, swap): https://odoo.ia.sa/en/docs/server/
 2. **Download and verify:**
    ```bash
-   git clone --branch 3.3.1 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+   git clone --branch 3.3.2 https://github.com/IbrahimAljuhani/InstallOdooScript.git
    cd InstallOdooScript
    sha256sum -c SHA256SUMS        # every line must say OK
    chmod +x *.sh

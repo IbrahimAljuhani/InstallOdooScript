@@ -3,7 +3,7 @@
 [![Ubuntu 22.04 | 24.04](https://img.shields.io/badge/Ubuntu-22.04%20|%2024.04-333333?logo=ubuntu)](https://ubuntu.com/)
 [![Odoo 17–20](https://img.shields.io/badge/Odoo-17.0%20|%2018.0%20|%2019.0%20|%2020.0-00A09D?logo=odoo)](https://www.odoo.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-3.3.1-blueviolet)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.3.2-blueviolet)](CHANGELOG.md)
 
 Bash toolkit to **install, manage and safely remove multiple isolated Odoo Community
 instances** on one Ubuntu server — with Nginx, Let's Encrypt, a Cloudflare-only
@@ -57,7 +57,7 @@ firewall, workers, wkhtmltopdf and OCA `queue_job`.
 ### 1. Download
 
 ```bash
-git clone --branch 3.3.1 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+git clone --branch 3.3.2 https://github.com/IbrahimAljuhani/InstallOdooScript.git
 cd InstallOdooScript
 sha256sum -c SHA256SUMS        # every line must say OK
 chmod +x *.sh

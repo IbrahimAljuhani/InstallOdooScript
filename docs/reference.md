@@ -96,7 +96,7 @@ Each installation writes `/root/odoo-installs/<instance>_<YYYYmmdd_HHMMSS>_manif
   "workers":          6,
   "cloudflare_lock":  true,
   "wkhtmltopdf":      true,
-  "script_version":   "3.3.1",
+  "script_version":   "3.3.2",
   "nginx_enabled":    true,
   "domain":           "erp.example.com",
   "ssl_enabled":      true,

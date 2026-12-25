@@ -2,13 +2,13 @@
 ################################################################################
 # Odoo Instance Manager
 # Author: Ibrahim Aljuhani
-# Version: 3.3.1
+# Version: 3.3.2
 # Companion of install_odoo.sh / delete_odoo.sh (instances created by them)
 # Modes: interactive numbered menu (no arguments) | direct commands (cron/CI)
 ################################################################################
 set -euo pipefail
 
-TOOL_VERSION="3.3.1"
+TOOL_VERSION="3.3.2"
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Colors & output helpers
@@ -65,6 +65,13 @@ CUR=""                                     # selected instance (menu mode)
 log_action() {
     [ -f "$LOG_FILE" ] || install -m 600 /dev/null "$LOG_FILE"
     echo "$(date '+%Y-%m-%d %H:%M:%S')  [$1]  $2" >> "$LOG_FILE"
+}
+# secrets_append "<line>": the secrets file is root-only from its first byte
+# (created with install -m 600, as install_odoo.sh does), never 644 for a moment.
+secrets_append() {
+    [ -f "$SECRETS_FILE" ] || install -m 600 /dev/null "$SECRETS_FILE"
+    printf '%s\n' "$1" >> "$SECRETS_FILE"
+    chmod 600 "$SECRETS_FILE"
 }
 
 pause() { echo ""; read -rp "  Press Enter to continue..." _ || true; }
@@ -561,8 +568,7 @@ EOF
         echo "$out" | tail -n 10
         print_error "Database '$db' was created but its admin password could NOT be changed (still admin/admin) — change it right after the first login."
     fi
-    echo "$(date '+%Y-%m-%d %H:%M:%S')  instance='$u'  database='$db'  admin_login='$login'  admin_password='$pw'" >> "$SECRETS_FILE"
-    chmod 600 "$SECRETS_FILE"
+    secrets_append "$(date '+%Y-%m-%d %H:%M:%S')  instance='$u'  database='$db'  admin_login='$login'  admin_password='$pw'"
 
     $was_active && service_start "$u"
     log_action "$u" "create-db db=$db modules=$modules"
@@ -2186,8 +2192,7 @@ cmd_master_password() {   # cmd_master_password <instance> [hash]
         conf_set "$u" admin_passwd "$pw"
     fi
     rm -f "$(conf_file "$u").bak"
-    echo "$(date '+%Y-%m-%d %H:%M:%S')  instance='$u'  master_password='$pw'  (changed by odoo-manage)" >> "$SECRETS_FILE"
-    chmod 600 "$SECRETS_FILE"
+    secrets_append "$(date '+%Y-%m-%d %H:%M:%S')  instance='$u'  master_password='$pw'  (changed by odoo-manage)"
     service_restart "$u"
     log_action "$u" "master password changed"
     echo ""
