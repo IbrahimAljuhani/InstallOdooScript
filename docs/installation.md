@@ -220,7 +220,8 @@ stops at once with **Another installation is already running** (`--dry-run` is
 not affected).
 
 Each instance needs its own name and HTTP port, and the gevent port (HTTP + 3) must be
-free too. A convenient pattern is to space ports by 100: `8069`, `8169`, `8269` …
+free too. The installer refuses a port that another instance uses, even while that
+instance is stopped (from 3.3.1). A convenient pattern is to space ports by 100: `8069`, `8169`, `8269` …
 
 Each instance with Nginx needs its own domain or subdomain. The firewall is
 server-wide: if one instance uses the Cloudflare lock, an instance installed with

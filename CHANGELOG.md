@@ -1,5 +1,45 @@
 # Changelog
 
+## 3.3.1 — 2026-12-25
+
+Fixes and hardening; no new features.
+
+**Existing servers:** copy the new `odoo_manage.sh` and `delete_odoo.sh` into place (see
+[odoo-manage → Installation](docs/odoo-manage.md#installation)). Nothing changes on
+running instances. The installer changes apply to new instances.
+
+### Security
+- **Node.js is installed from NodeSource's APT repository with its own signing key.**
+  The installer no longer runs NodeSource's setup script as root
+  (`curl … | sudo -E bash -`). The key goes in `/etc/apt/keyrings/nodesource.gpg`
+  and is used for this repository only. Its fingerprint is pinned in the installer:
+  a different key is refused and nothing is added. A
+  `nodesource.list` left by the old script is replaced. When Node.js 22 and `rtlcss`
+  are already installed (a second instance), the step is skipped.
+- `rm -rf` on a variable now always stops on an empty value (`${var:?}`) in the three
+  scripts, for example the instance's home and log folders in `delete_odoo.sh`.
+
+### Fixed
+- **Checks that read a command's output could give a wrong answer.** Under
+  `pipefail`, `cmd | grep -q` fails when `grep` stops reading early and the command
+  gets SIGPIPE, which happens with long outputs. This was the same bug as the
+  instance count in the 3.3.0 delete dry-run. 14 such checks are fixed, among them:
+  - whether an instance already exists (`systemctl list-unit-files`);
+  - whether a port is in use (`ss`);
+  - whether UFW is active and whether the Cloudflare lock is on.
+- **The gevent/WebSocket port (HTTP port + 3) could collide with another instance.**
+  The installer only warned and went on, so live chat and notifications broke on one
+  of the two instances. Now both ports must be free, also against the ports in the
+  configs of stopped instances, or the installer asks for another port
+  (non-interactive: it stops before changing anything).
+- **The interactive port question ignored the second answer.** After "Port … is
+  already in use", the port typed at "Enter a different port" was asked for again.
+- **An instance installed without Nginx was unreachable when UFW was active** (for
+  example turned on by another instance with Nginx). The installer now allows the
+  instance's HTTP port in that case. It still never turns UFW on by itself.
+  `delete_odoo.sh` removes that rule with the instance.
+- Removed unused code (`BACKUP_DIR` in the installer, `f2b` in the security report).
+
 ## 3.3.0 — 2026-12-16
 
 Security, error logs, optional modules and AI assistants. Tested on Ubuntu 24.04 with

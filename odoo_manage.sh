@@ -2,13 +2,13 @@
 ################################################################################
 # Odoo Instance Manager
 # Author: Ibrahim Aljuhani
-# Version: 3.3.0
+# Version: 3.3.1
 # Companion of install_odoo.sh / delete_odoo.sh (instances created by them)
 # Modes: interactive numbered menu (no arguments) | direct commands (cron/CI)
 ################################################################################
 set -euo pipefail
 
-TOOL_VERSION="3.3.0"
+TOOL_VERSION="3.3.1"
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Colors & output helpers
@@ -108,7 +108,7 @@ cleanup_on_exit() {
         psql_pg "DROP DATABASE IF EXISTS $(pg_ident "$CLEANUP_DB") WITH (FORCE)" >/dev/null 2>&1 || true
         CLEANUP_DB=""
     fi
-    for p in "${CLEANUP_PATHS[@]}"; do rm -rf "$p"; done
+    for p in "${CLEANUP_PATHS[@]}"; do rm -rf "${p:?}"; done
     return 0
 }
 
@@ -611,12 +611,12 @@ backup_one_db() {
     mkdir -p "$dir"; chmod 700 "$BACKUP_ROOT/$u" "$(dirname "$dir")" "$dir"
     print_step "Dumping database '$db' ($(human_size "$dsize"))..."
     if ! sudo -u postgres pg_dump -Fc "$db" > "$dir/dump.pgc"; then
-        rm -rf "$dir"; print_warn "pg_dump failed for '$db'."; return 1
+        rm -rf "${dir:?}"; print_warn "pg_dump failed for '$db'."; return 1
     fi
     if [ -d "$fs" ]; then
         print_step "Archiving filestore ($(human_size "${fsize:-0}"))..."
         if ! tar -czf "$dir/filestore.tar.gz" -C "$(filestore_root "$u")" "$db"; then
-            rm -rf "$dir"; print_warn "Filestore archive failed for '$db'."; return 1
+            rm -rf "${dir:?}"; print_warn "Filestore archive failed for '$db'."; return 1
         fi
     fi
     {
@@ -1873,7 +1873,7 @@ cmd_security_report() {
         row_warn "Odoo port exposure" "direct on $iface:$(conf_get "$u" http_port), no Nginx/TLS"
     fi
 
-    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -c "Status: active" >/dev/null; then
         local ust cf
         ust=$(ufw status 2>/dev/null)
         row_ok "Firewall (UFW)" "active"
@@ -1894,7 +1894,7 @@ cmd_security_report() {
 # touched automatically, a mistake there locks the admin out).
 SERVER_PREP_DOC="docs/server-preparation.md"
 server_security_rows() {
-    local sshd_t v kbd f2b auto reboot cronhits swap_b tz pkgs
+    local sshd_t v kbd auto reboot cronhits swap_b tz pkgs
     echo ""
     echo -e "  ${BOLD}Server${NC}  ${DIM}(how to fix: $SERVER_PREP_DOC)${NC}"
 
@@ -2371,7 +2371,7 @@ cmd_login_limit() {   # cmd_login_limit <instance> <on|off|status> [per-minute]
         [[ -n "$up" ]] || print_error "Could not read the Odoo upstream from $site."
         # Behind the Cloudflare lock without the real-IP file, every visitor
         # would share Cloudflare's addresses and the same limit.
-        if ufw status 2>/dev/null | grep -qE '^(80|443)/tcp( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+[0-9a-fA-F:.]+/[0-9]+' \
+        if ufw status 2>/dev/null | grep -cE '^(80|443)/tcp( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+[0-9a-fA-F:.]+/[0-9]+' >/dev/null \
            && [ ! -f "$CF_REALIP_CONF" ]; then
             print_error "Cloudflare lock without the real-IP configuration — run 'sudo odoo-manage cf-refresh' first."
         fi
@@ -2505,7 +2505,7 @@ cmd_db_manager() {
     [[ "$ip" =~ ^[0-9a-fA-F:.]+$ && "$ip" == *[.:]* ]] \
         || print_error "Could not detect your IP address — pass the address your browser uses with --ip."
     # Behind the Cloudflare lock Nginx must see the visitor's IP, not Cloudflare's.
-    if ufw status 2>/dev/null | grep -qE '^(80|443)/tcp( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+[0-9a-fA-F:.]+/[0-9]+' \
+    if ufw status 2>/dev/null | grep -cE '^(80|443)/tcp( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+[0-9a-fA-F:.]+/[0-9]+' >/dev/null \
        && [ ! -f "$CF_REALIP_CONF" ]; then
         print_error "Cloudflare lock without the real-IP configuration — run 'sudo odoo-manage cf-refresh' first."
     fi

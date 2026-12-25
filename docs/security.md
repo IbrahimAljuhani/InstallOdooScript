@@ -28,10 +28,10 @@ does **not** protect against.
    against the release's `SHA256SUMS`:
 
    ```bash
-   git clone --branch 3.3.0 https://github.com/IbrahimAljuhani/InstallOdooScript.git
+   git clone --branch 3.3.1 https://github.com/IbrahimAljuhani/InstallOdooScript.git
    cd InstallOdooScript
    sha256sum -c SHA256SUMS            # every line must say OK
-   git verify-tag 3.3.0               # if the tag is signed (shows "Good signature")
+   git verify-tag 3.3.1               # if the tag is signed (shows "Good signature")
    ```
 
 2. **Read the scripts.** They are plain Bash, with no compiled or obfuscated parts and
@@ -63,6 +63,7 @@ These changes are **server-wide**:
 | wkhtmltopdf | Package `wkhtmltox` (shared by all instances) | No |
 | Nginx *(with `--nginx`)* | Installed if missing. In `nginx.conf`: `server_tokens off` and `client_max_body_size 1G`. Ubuntu's `default` site is disabled and replaced by `000-default-block`. Shared files in `conf.d/` (see [reference.md](reference.md#file-locations)) | The instance's site; `ws_upgrade_map.conf` when no instance is left. The other shared files and `nginx.conf` settings stay |
 | UFW *(with `--nginx`)* | Your SSH port(s) are allowed first, then UFW is enabled. 80/443 are opened (or limited to Cloudflare), and the Odoo port is denied | The instance's port rule |
+| UFW *(without `--nginx`)* | Only if UFW is already active: the instance's HTTP port is allowed *(from 3.3.1)*. UFW is never turned on | The instance's port rule |
 | Certbot *(with `--ssl`)* | Certificate for the domain; renewal by Certbot's own systemd timer | The certificate, unless `--keep-db` is used or another site uses it. Certbot itself stays |
 | Tools | `/usr/local/lib/odoo-manage/` and the command `/usr/local/sbin/odoo-manage` | No |
 | Root files | `/root/odoo-secrets.txt`, `/root/odoo-installs/`, `/root/odoo-backups/` (all root-only) | Kept on purpose |
@@ -79,7 +80,7 @@ server, update it yourself first and review what will change.
 |---|---|---|
 | Ubuntu archive | System packages | APT signatures (Ubuntu keys) |
 | `apt.postgresql.org` | PostgreSQL 16 | APT signatures (PGDG key from `postgresql.org`, over HTTPS) |
-| `deb.nodesource.com` | Node.js 22 | The NodeSource setup script runs as root, trusted via HTTPS only. The packages it installs are then APT-signed. |
+| `deb.nodesource.com` | Node.js 22 | APT signatures. The NodeSource key is downloaded over HTTPS and **its fingerprint is pinned in the script** (`6F71F525…9B1BE0B4`): another key is refused. It is kept in its own keyring. No setup script runs *(from 3.3.1)* |
 | `registry.npmjs.org` | `rtlcss` | HTTPS and npm's integrity checks |
 | `github.com/wkhtmltopdf` | wkhtmltopdf 0.12.6.1-3 | **sha256 pinned in the script**: a different file is refused |
 | `github.com/odoo/odoo` | Odoo source (branch of the chosen version) | HTTPS (official repository) |

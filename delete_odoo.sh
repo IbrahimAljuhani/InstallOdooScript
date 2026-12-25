@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Instance Deletion Script
 # Author: Ibrahim Aljuhani
-# Compatible with: install_odoo.sh v3.3.0
+# Compatible with: install_odoo.sh v3.3.1
 # Features: Safe detection, Dry-run, Non-interactive, Backup, Full cleanup
 ################################################################################
 set -euo pipefail
@@ -93,7 +93,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Instance Deletion Tool"
-    box_title "Version 3.3.0"
+    box_title "Version 3.3.1"
     box_bottom
     echo ""
 }
@@ -154,7 +154,7 @@ show_help() {
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Instance Detection
-#  Validates all artifacts created by install_odoo.sh v3.3.0
+#  Validates all artifacts created by install_odoo.sh v3.3.1
 # ─────────────────────────────────────────────────────────────────────────────
 is_odoo_instance() {
     local user="$1"
@@ -198,7 +198,7 @@ pg_sql_ident()   { local s="${1//\"/\"\"}"; printf '"%s"' "$s"; }
 
 pg_role_exists() {
     sudo -u postgres psql -d postgres -tAc \
-        "SELECT 1 FROM pg_roles WHERE rolname = $(pg_sql_literal "$1")" 2>/dev/null | grep -q 1
+        "SELECT 1 FROM pg_roles WHERE rolname = $(pg_sql_literal "$1")" 2>/dev/null | grep -c 1 >/dev/null
 }
 
 # One database name per line
@@ -438,10 +438,17 @@ step_remove_service_files() {
     # Remove UFW deny rule added by Nginx setup — only if it actually exists
     # (ufw prints "Could not delete non-existent rule" on stdout otherwise)
     if [[ -n "$oe_port" ]] && command -v ufw &>/dev/null \
-       && sudo ufw status 2>/dev/null | grep -qE "^${oe_port}(/tcp)?[[:space:]]+DENY"; then
+       && sudo ufw status 2>/dev/null | grep -cE "^${oe_port}(/tcp)?[[:space:]]+DENY" >/dev/null; then
         sudo ufw delete deny "$oe_port" >/dev/null 2>&1 || true
         report "✓ UFW deny rule for port $oe_port removed"
         print_info "UFW rule for port $oe_port cleaned up."
+    fi
+    # Allow rule added for an instance without Nginx (install_odoo.sh 3.3.1+)
+    if [[ -n "$oe_port" ]] && command -v ufw &>/dev/null \
+       && sudo ufw status 2>/dev/null | grep -cE "^${oe_port}/tcp[[:space:]]+ALLOW[[:space:]]+Anywhere" >/dev/null; then
+        sudo ufw delete allow "${oe_port}/tcp" >/dev/null 2>&1 || true
+        report "✓ UFW allow rule for port $oe_port removed"
+        print_info "UFW allow rule for port $oe_port removed."
     fi
 
     print_info "Service files removed."
@@ -463,15 +470,15 @@ step_remove_user_and_dirs() {
         local kept="$KEPT_FILESTORE_DIR/$OE_USER"
         sudo mkdir -p "$KEPT_FILESTORE_DIR"
         sudo chmod 700 "$KEPT_FILESTORE_DIR"
-        sudo rm -rf "$kept"
+        sudo rm -rf "${kept:?}"
         sudo mv "$fs" "$kept"
         report "✓ Filestore kept (--keep-db) → $kept"
         print_info "Filestore moved to $kept (restored on reinstall)."
     fi
 
     sudo userdel -r "$OE_USER" 2>/dev/null || true
-    sudo rm -rf "/$OE_USER"
-    sudo rm -rf "/var/log/$OE_USER"
+    sudo rm -rf "/${OE_USER:?}"
+    sudo rm -rf "/var/log/${OE_USER:?}"
     report "✓ System user '$OE_USER' deleted"
     report "✓ Home directory /$OE_USER removed"
     report "✓ Log directory /var/log/$OE_USER removed"
@@ -553,7 +560,7 @@ step_remove_nginx() {
             report "• SSL certificate '$cert_name' kept (--keep-db: reinstall will reuse it)"
             cert_name=""
         elif grep -lsF "/etc/letsencrypt/live/$cert_name/" /etc/nginx/sites-available/* 2>/dev/null \
-                | grep -vxF "/etc/nginx/sites-available/$OE_USER" | grep -q .; then
+                | grep -vxF "/etc/nginx/sites-available/$OE_USER" | grep -c . >/dev/null; then
             report "• SSL certificate '$cert_name' kept (used by another site)"
             cert_name=""
         fi
@@ -611,7 +618,7 @@ step_remove_nginx_cache() {
         return
     fi
 
-    sudo rm -rf "$cache_dir"
+    sudo rm -rf "${cache_dir:?}"
     report "✓ Nginx static cache removed: $cache_dir"
     print_info "Nginx cache removed."
 }

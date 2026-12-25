@@ -2,7 +2,7 @@
 ################################################################################
 # Odoo Multi-Instance Installation Script
 # Author: Ibrahim Aljuhani
-# Version: 3.3.0
+# Version: 3.3.1
 # Supports: Ubuntu 22.04+
 # Architecture: Configuration-First Pattern (Gather → Validate → Execute)
 # Modes: Interactive | Non-Interactive | Dry-Run
@@ -116,7 +116,7 @@ print_banner() {
     echo ""
     box_top
     box_title "Odoo Multi-Instance Installer"
-    box_title "Version 3.3.0"
+    box_title "Version 3.3.1"
     box_bottom
     echo ""
 }
@@ -166,7 +166,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_IP=$(hostname -I | awk '{print $1}')
 SECRETS_FILE="/root/odoo-secrets.txt"
 MANIFEST_DIR="/root/odoo-installs"
-BACKUP_DIR="/root/odoo-backups"
 KEPT_FILESTORE_DIR="/root/odoo-kept-filestore"   # written by delete_odoo.sh --keep-db
 
 # On a failed run, point to the cleanup command for the half-installed instance.
@@ -203,14 +202,43 @@ check_instance_exists() {
     local user="$1"
     id "$user" &>/dev/null && return 0
     [ -f "/etc/${user}-server.conf" ] && return 0
-    systemctl list-unit-files --type=service 2>/dev/null | grep -q "^${user}-server\.service" && return 0
+    systemctl list-unit-files --type=service 2>/dev/null | grep -c "^${user}-server\.service" >/dev/null && return 0
     return 1
 }
 
 check_port_in_use() {
     local port="$1"
-    ss -tuln 2>/dev/null | grep -q ":$port\b" && return 0
+    ss -tuln 2>/dev/null | grep -c ":$port\b" >/dev/null && return 0
     return 1
+}
+
+# A port written in another instance's config is taken even while that instance
+# is stopped (check_port_in_use only sees listening ports).
+port_in_configs() {
+    local port="$1" f
+    for f in /etc/*-server.conf; do
+        [ -f "$f" ] || continue
+        [[ "$f" == "/etc/${OE_USER}-server.conf" ]] && continue
+        grep -qE "^[[:space:]]*(http_port|gevent_port|longpolling_port)[[:space:]]*=[[:space:]]*${port}[[:space:]]*$" "$f" && return 0
+    done
+    return 1
+}
+
+port_taken() { check_port_in_use "$1" || port_in_configs "$1"; }
+
+# Both ports of the instance: HTTP and gevent/WebSocket (= HTTP + 3). Prints the
+# reason and returns 1 when one of them cannot be used.
+ports_available() {
+    local http="$1" gev=$(( $1 + 3 ))
+    if port_taken "$http"; then
+        print_warn "Port $http is already used (by a running service or another Odoo instance)."
+        return 1
+    fi
+    if (( gev > 65535 )) || port_taken "$gev"; then
+        print_warn "Port $gev is already used — it would be this instance's gevent/WebSocket port (HTTP port + 3). Choose another HTTP port."
+        return 1
+    fi
+    return 0
 }
 
 check_nginx_installed() {
@@ -755,17 +783,10 @@ gather_inputs() {
             print_warn "Port must be between 1024 and 65535."
             continue
         fi
-        if check_port_in_use "$OE_PORT"; then
-            print_warn "Port $OE_PORT is already in use!"
-            read -rp "  Enter a different port: " OE_PORT
-            continue
-        fi
+        ports_available "$OE_PORT" || continue
         break
     done
     GEVENT_PORT=$((OE_PORT + 3))
-    if check_port_in_use "$GEVENT_PORT"; then
-        print_warn "Gevent/WebSocket port $GEVENT_PORT is in use. Live features may not work."
-    fi
     print_info "HTTP port: $OE_PORT  |  Gevent/WebSocket port: $GEVENT_PORT"
 
     # ── Nginx ──────────────────────────────────────────────────────────────
@@ -992,10 +1013,46 @@ step_install_packages() {
 }
 
 NODE_MAJOR=22   # Node.js 22 LTS (Node 20 reached end-of-life in April 2026)
+# Fingerprint of NodeSource's repository signing key (the key in use since 2023).
+# A different key is refused: if NodeSource ever replaces it, this line is updated
+# in a new release after checking the new key.
+NODESOURCE_KEY_FPR="6F71F525282841EEDAF851B42F59B5F99B1BE0B4"
 
 step_install_nodejs() {
-    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash - \
-        || print_error "Failed to add NodeSource repository."
+    local have
+    have=$(node --version 2>/dev/null || true)
+    if [[ "$have" == "v${NODE_MAJOR}."* ]] && command -v rtlcss &>/dev/null; then
+        print_info "Node.js $have and rtlcss already installed."
+        return
+    fi
+
+    # NodeSource's APT repository, added the way PostgreSQL's is: its signing key
+    # in its own keyring, used for this repository only. No setup script from the
+    # internet runs as root (the old 'curl … | sudo -E bash -'). Files left by that
+    # script (nodesource.list, possibly another Node major) are replaced.
+    local key fpr
+    work_tmp
+    key="$WORK_TMP/nodesource-repo.gpg.key"
+    curl -fsSL --proto '=https' "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key" -o "$key" \
+        || print_error "Could not download the NodeSource signing key. Check the server's internet and DNS, then run the installer again."
+    fpr=$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "fpr" && !f { print $10; f = 1 }' || true)
+    [[ "$fpr" == "$NODESOURCE_KEY_FPR" ]] \
+        || print_error "NodeSource's signing key is not the expected one (fingerprint ${fpr:-unreadable}) — nothing was added. Check for a newer release of this installer."
+    print_security "NodeSource signing key verified (fingerprint ${NODESOURCE_KEY_FPR:0:8}…${NODESOURCE_KEY_FPR: -8})."
+    sudo install -d -m 755 /etc/apt/keyrings
+    gpg --dearmor < "$key" | sudo tee /etc/apt/keyrings/nodesource.gpg > /dev/null \
+        || print_error "Failed to store the NodeSource signing key."
+    sudo chmod 644 /etc/apt/keyrings/nodesource.gpg
+    sudo rm -f /etc/apt/sources.list.d/nodesource.list
+    sudo tee /etc/apt/sources.list.d/nodesource.sources > /dev/null <<EOF
+Types: deb
+URIs: https://deb.nodesource.com/node_${NODE_MAJOR}.x
+Suites: nodistro
+Components: main
+Signed-By: /etc/apt/keyrings/nodesource.gpg
+EOF
+    print_security "NodeSource repository added with its own signing key (no remote script runs as root)."
+    sudo apt-get update -y || print_error "Could not read the NodeSource repository (apt-get update)."
     sudo apt-get install -y nodejs || print_error "Failed to install Node.js ${NODE_MAJOR}."
     sudo npm install -g rtlcss || print_error "Failed to install rtlcss."
     print_info "Node.js $(node --version 2>/dev/null) and rtlcss installed."
@@ -1008,7 +1065,7 @@ step_install_wkhtmltopdf() {
     fi
 
     # Already installed (shared by all instances on this server)?
-    if command -v wkhtmltopdf &>/dev/null && wkhtmltopdf --version 2>/dev/null | grep -q "with patched qt"; then
+    if command -v wkhtmltopdf &>/dev/null && wkhtmltopdf --version 2>/dev/null | grep -c "with patched qt" >/dev/null; then
         print_info "wkhtmltopdf already installed: $(wkhtmltopdf --version 2>/dev/null | head -n1)"
         return
     fi
@@ -1071,7 +1128,7 @@ step_install_wkhtmltopdf() {
 }
 
 step_setup_postgresql() {
-    if dpkg -l postgresql-16 2>/dev/null | grep -q "^ii"; then
+    if dpkg -l postgresql-16 2>/dev/null | grep -c "^ii" >/dev/null; then
         print_info "PostgreSQL 16 is already installed."
         sudo systemctl is-active --quiet postgresql || {
             sudo systemctl start postgresql
@@ -1093,7 +1150,7 @@ http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
 
 step_create_pg_user() {
     if ! sudo -u postgres psql -d postgres -tAc \
-        "SELECT 1 FROM pg_roles WHERE rolname='$OE_USER'" 2>/dev/null | grep -q 1
+        "SELECT 1 FROM pg_roles WHERE rolname='$OE_USER'" 2>/dev/null | grep -c 1 >/dev/null
     then
         sudo -u postgres createuser --createdb "$OE_USER"
         print_info "PostgreSQL user '$OE_USER' created."
@@ -1141,7 +1198,7 @@ step_clone_odoo() {
         sudo -u "$OE_USER" git clone --depth 1 --branch "$OE_VERSION" \
             https://github.com/odoo/odoo "$OE_HOME_EXT" || rc=$?
         if (( rc != 0 )); then
-            sudo rm -rf "$OE_HOME_EXT"   # a partial clone would be skipped on the next run
+            sudo rm -rf "${OE_HOME_EXT:?}"   # a partial clone would be skipped on the next run
             if (( rc == 130 || rc == 143 )) || $INTERRUPTED; then on_interrupt; fi
             print_error "Failed to clone Odoo $OE_VERSION from GitHub (exit $rc) — check the network; the output above shows the reason."
         fi
@@ -1418,7 +1475,7 @@ wait_for_http_port() {
     local port="$1" i
     print_step "Waiting for Odoo to accept connections on port $port (up to 120s)..."
     for i in $(seq 1 60); do
-        if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+        if ss -ltnH "sport = :$port" 2>/dev/null | grep -c . >/dev/null; then
             print_info "Odoo is listening on port $port (after $(( (i - 1) * 2 ))s)."
             return 0
         fi
@@ -1514,6 +1571,19 @@ apply_cloudflare_lock() {
     fi
 }
 
+# Without Nginx, Odoo is reached directly on its HTTP port. When UFW is already
+# active (e.g. another instance behind Nginx turned it on), that port was closed
+# and the new instance was unreachable. UFW is never turned on here.
+step_open_direct_port() {
+    if ! command -v ufw &>/dev/null || ! sudo ufw status 2>/dev/null | grep -c "Status: active" >/dev/null; then
+        print_info "UFW is not active — port ${OE_PORT} is reachable without a firewall rule."
+        return
+    fi
+    sudo ufw allow "${OE_PORT}/tcp" comment "odoo ${OE_USER}" >/dev/null \
+        || print_error "Could not open port ${OE_PORT} in UFW."
+    print_security "UFW: port ${OE_PORT}/tcp opened for ${OE_USER} (no Nginx: Odoo is reached directly)."
+}
+
 step_configure_nginx() {
     if ! check_nginx_installed; then
         print_step "Installing Nginx..."
@@ -1533,7 +1603,7 @@ step_configure_nginx() {
         sudo ufw allow "${_p}/tcp" >/dev/null 2>&1 || true
     done
     print_security "UFW: SSH allowed on port(s): ${_ssh_ports//$'\n'/ }"
-    if ! sudo ufw status | grep -q "Status: active"; then
+    if ! sudo ufw status | grep -c "Status: active" >/dev/null; then
         print_warn "UFW is inactive — enabling it now (SSH already allowed)."
         sudo ufw --force enable
         print_security "UFW enabled."
@@ -1543,7 +1613,7 @@ step_configure_nginx() {
         # No domain / not proxied → plain public 80/443.
         # Firewall rules are server-wide: if another instance already locked
         # 80/443 to Cloudflare, opening them here also exposes that instance.
-        if sudo ufw status 2>/dev/null | grep -qE '^(80|443)(/tcp)?[[:space:]]+ALLOW[[:space:]]+[0-9a-f.:]+/[0-9]+'; then
+        if sudo ufw status 2>/dev/null | grep -cE '^(80|443)(/tcp)?[[:space:]]+ALLOW[[:space:]]+[0-9a-f.:]+/[0-9]+' >/dev/null; then
             print_warn "This server already restricts 80/443 to Cloudflare IPs (another instance)."
             print_warn "Opening 80/443 to everyone will also expose the origin IP of those instances."
             _cf_confirm_continue
@@ -1964,7 +2034,8 @@ NGINXEOF
 
 step_generate_manifest() {
     sudo mkdir -p "$MANIFEST_DIR"
-    local MANIFEST_FILE="$MANIFEST_DIR/${OE_USER}_$(date +%Y%m%d_%H%M%S)_manifest.json"
+    local MANIFEST_FILE
+    MANIFEST_FILE="$MANIFEST_DIR/${OE_USER}_$(date +%Y%m%d_%H%M%S)_manifest.json"
     local NGINX_EN="false"
     local SSL_EN="false"
     local QJ_EN="false"
@@ -1981,7 +2052,7 @@ step_generate_manifest() {
   "workers":          $OE_WORKERS,
   "cloudflare_lock":  $CLOUDFLARE_LOCK,
   "wkhtmltopdf":      $( [[ "$INSTALL_WKHTMLTOPDF" == "True" ]] && echo true || echo false ),
-  "script_version":   "3.3.0",
+  "script_version":   "3.3.1",
   "nginx_enabled":    $NGINX_EN,
   "domain":           "$NGINX_DOMAIN",
   "ssl_enabled":      $SSL_EN,
@@ -2067,6 +2138,7 @@ execute_installation() {
         execute_step "Configuring Nginx"     step_configure_nginx
     else
         NGINX_ACCESS_URL="http://${SERVER_IP}:${OE_PORT}"
+        execute_step "Opening port ${OE_PORT} in UFW (if active)" step_open_direct_port
     fi
 
     print_section "Finalization"
@@ -2243,7 +2315,7 @@ main() {
         if check_instance_exists "$OE_USER"; then
             print_error "Instance/user '$OE_USER' already exists. Remove it first (sudo ./delete_odoo.sh --instance $OE_USER) or choose another name."
         fi
-        check_port_in_use "$OE_PORT" && print_error "Port $OE_PORT is already in use. Choose another --port."
+        ports_available "$OE_PORT" || print_error "Choose another --port."
         case "$OE_VERSION" in
             17.0|18.0|19.0|20.0) ;;
             *) print_error "Invalid version: '$OE_VERSION'. Supported: ${SUPPORTED_VERSIONS// / | }" ;;
@@ -2268,9 +2340,6 @@ main() {
             fi
         fi
         GEVENT_PORT=$((OE_PORT + 3))
-        if check_port_in_use "$GEVENT_PORT"; then
-            print_warn "Gevent/WebSocket port $GEVENT_PORT is already in use. Live features may not work."
-        fi
     fi
 
     resolve_cloudflare_lock
